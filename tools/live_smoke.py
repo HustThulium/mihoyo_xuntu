@@ -21,13 +21,24 @@ from map_overlay.demo import make_demo, mini_at
 from map_overlay.capture import CapturePause, TrackingWorker, PreviewWorker, grab
 from map_overlay.settings import MinimapPosition
 from map_overlay.geometry import transform_points
+from map_overlay.project import Project
 from map_overlay.widgets import RouteOverlay, qimage
 
 app = QApplication([])
 project = make_demo()
 parser = argparse.ArgumentParser()
 parser.add_argument("--screen", type=int, default=0)
+parser.add_argument("--group", action="store_true", help="Test two overlapping regions and departure from the first")
 args = parser.parse_args()
+initial = (600, 485) if args.group else (560, 485)
+destination_center = (715, 485) if args.group else (620, 465)
+regions, offsets = [], []
+if args.group:
+    for left, right in [(0, 630), (570, project.image.shape[1])]:
+        image = project.image[:, left:right].copy()
+        ink = project.ink.copy(left, 0, image.shape[1], image.shape[0])
+        regions.append(Project(image, ink=ink))
+        offsets.append(left)
 
 
 class Host(QWidget):
@@ -35,7 +46,7 @@ class Host(QWidget):
         super().__init__()
         self.setWindowTitle("循图自动验证 · 合成小地图（约六秒后关闭）")
         self.resize(700, 480)
-        self.image, _ = mini_at(project.image)
+        self.image, _ = mini_at(project.image, center=initial)
         self.phase = "等待测试窗口进入前台"
 
     def paintEvent(self, event):
@@ -59,7 +70,8 @@ started = 0
 metrics = dict(ready_frames=0, blank_rejections=0, resize_rejections=0,
                max_center_error=0., max_overlay_box_error=0, exclusion_error=None, errors=[],
                screenshot_pixels=None, resumed_pixels=None,
-               preview_frames=0, preview_blank_frames=0, preview_resize_rejections=0)
+               preview_frames=0, preview_blank_frames=0, preview_resize_rejections=0,
+               overlap_frames=0, departure_frames=0)
 preview_capture_times = []
 baseline = None
 exit_code = 1
@@ -76,12 +88,22 @@ def receive(payload):
         metrics["ready_frames"] += 1
         matrix = payload["match"].matrix
         h, w = payload["image"].shape[:2]
+        confirmed = payload.get("confirmed", {})
         if .3 < elapsed < 1.8 or 3.3 < elapsed < 4.8:
-            expected = [560, 485] if elapsed < 2 else [620, 465]
-            center = transform_points([[w/2, h/2]], matrix)[0]
-            metrics["max_center_error"] = max(metrics["max_center_error"], float(np.linalg.norm(center-expected)))
+            expected = initial if elapsed < 2 else destination_center
+            transforms = [(match.matrix, offsets[i]) for i, match in confirmed.items()] if args.group else [(matrix, 0)]
+            for transform, offset in transforms:
+                center = transform_points([[w/2, h/2]], transform)[0] + [offset, 0]
+                metrics["max_center_error"] = max(metrics["max_center_error"], float(np.linalg.norm(center-expected)))
+            if elapsed < 2 and set(confirmed) == {0, 1}:
+                metrics["overlap_frames"] += 1
+            if elapsed > 3.3 and set(confirmed) == {1}:
+                metrics["departure_frames"] += 1
         try:
-            overlay.display(payload["box"], project, matrix)
+            if args.group:
+                overlay.display_layers(payload["box"], [(regions[i], confirmed[i].matrix) for i in sorted(confirmed)])
+            else:
+                overlay.display(payload["box"], project, matrix)
             actual = native.client_box(int(overlay.winId()))
             metrics["max_overlay_box_error"] = max(metrics["max_overlay_box_error"],
                                                     int(np.abs(np.array(actual)-payload["box"]).max()))
@@ -117,8 +139,9 @@ def begin():
     rect = [round(24*ratio), round(24*ratio), round(280*ratio), round(280*ratio)]
     baseline = grab((box[0]+rect[0], box[1]+rect[1], rect[2], rect[3]))
     metrics["device_pixel_ratio"] = ratio
+    references = [(region.image, None) for region in regions] if args.group else None
     worker = TrackingWorker(project.image, int(host.winId()), MinimapPosition(rect, box[2:]), 1,
-                            capture_pause=capture_pause)
+                            capture_pause=capture_pause, regions=references)
     worker.result.connect(receive)
     started = time.monotonic()
     preview_worker = PreviewWorker(int(host.winId()), MinimapPosition(rect, box[2:]), 2, capture_pause)
@@ -176,7 +199,7 @@ def blank():
 
 
 def relocate():
-    host.image, _ = mini_at(project.image, center=(620, 465))
+    host.image, _ = mini_at(project.image, center=destination_center)
     host.phase = "新位置：重新确认定位"
     host.update()
 
@@ -206,10 +229,13 @@ def finish():
               metrics["screenshot_pixels"] > metrics["resumed_pixels"] + 100 and
               metrics["preview_frames"] >= 8 and metrics["preview_blank_frames"] >= 1 and
               metrics["preview_resize_rejections"] >= 1 and not metrics["errors"])
+    if args.group:
+        passed = passed and metrics["overlap_frames"] >= 2 and metrics["departure_frames"] >= 2
     metrics["preview_capture_ms_mean"] = float(np.mean(preview_capture_times)) if preview_capture_times else None
     metrics["preview_capture_ms_max"] = max(preview_capture_times, default=None)
     metrics["passed"] = passed
-    destination = Path(__file__).resolve().parents[1] / ".cache/live-smoke.json"
+    filename = "live-smoke-group.json" if args.group else "live-smoke.json"
+    destination = Path(__file__).resolve().parents[1] / ".cache" / filename
     destination.parent.mkdir(exist_ok=True)
     destination.write_text(json.dumps(metrics, ensure_ascii=True, indent=2), encoding="utf-8")
     print(json.dumps(metrics, ensure_ascii=True, indent=2))

@@ -8,7 +8,7 @@ import numpy as np
 from PySide6.QtCore import QThread, Signal
 
 from . import native
-from .vision import Localizer, Match, PoseGate
+from .vision import GroupLocalizer, Localizer, Match, PoseGate
 
 
 class CapturePause:
@@ -91,7 +91,7 @@ class PreviewWorker(QThread):
 class TrackingWorker(QThread):
     result = Signal(object)
 
-    def __init__(self, image, hwnd, position, generation, seed=None, capture_pause=None):
+    def __init__(self, image, hwnd, position, generation, seed=None, capture_pause=None, *, regions=None):
         super().__init__()
         self.image = image
         self.hwnd = hwnd
@@ -100,6 +100,7 @@ class TrackingWorker(QThread):
         self.client_size = position.client_size
         self.generation = generation
         self.seed = seed
+        self.regions = regions
         self.capture_pause = capture_pause if capture_pause is not None else CapturePause()
         self.stop_event = threading.Event()
 
@@ -108,9 +109,26 @@ class TrackingWorker(QThread):
 
     def run(self):
         try:
-            cv_localizer = Localizer(self.image)
-            cv_localizer.reset(self.seed)
-            gate = PoseGate()
+            if self.regions is None:
+                localizer = Localizer(self.image)
+                localizer.reset(self.seed)
+                gate = PoseGate()
+            else:
+                localizers = []
+                for image, seed in self.regions:
+                    if self.stop_event.is_set():
+                        return
+                    region = Localizer(image)
+                    region.reset(seed)
+                    localizers.append(region)
+                localizer = GroupLocalizer(localizers)
+                gate = None
+
+            def reset():
+                localizer.reset()
+                if gate is not None:
+                    gate.reset()
+
             previous_revision = None
             with mss.mss() as screen:
                 while not self.stop_event.is_set():
@@ -124,12 +142,10 @@ class TrackingWorker(QThread):
                     box = native.client_box(self.hwnd, strict=False)
                     if box is None:
                         payload["match"].reason = "目标窗口已关闭或最小化"
-                        gate.reset()
-                        cv_localizer.reset()
+                        reset()
                     elif not self.position.matches(box[2:]):
                         payload["match"].reason = "游戏窗口尺寸已变化，请在“小地图位置设置”中重新框选"
-                        gate.reset()
-                        cv_localizer.reset()
+                        reset()
                     elif native.foreground_is(self.hwnd):
                         native.monitor_for(box)
                         absolute = self.position.absolute_box(box)
@@ -138,21 +154,24 @@ class TrackingWorker(QThread):
                             self.stop_event.wait(.10)
                             continue
                         if previous_revision is not None and revision != previous_revision:
-                            gate.reset()
-                            cv_localizer.reset()
+                            reset()
                         previous_revision = revision
-                        match = cv_localizer.locate(image)
-                        ready = gate.accept(match, image.shape)
+                        if gate is None:
+                            match, confirmed = localizer.locate(image)
+                            ready = bool(confirmed)
+                        else:
+                            match = localizer.locate(image)
+                            ready = gate.accept(match, image.shape)
+                            confirmed = {}
                         # Never emit an image captured across a window move or focus change.
                         if native.client_box(self.hwnd, strict=False) != box or not native.foreground_is(self.hwnd):
                             ready = False
-                            gate.reset()
-                            cv_localizer.reset()
+                            confirmed = {}
+                            reset()
                             match = Match(reason="窗口位置或前台状态变化，等待重新定位")
-                        payload.update(match=match, ready=ready, image=image, box=absolute)
+                        payload.update(match=match, ready=ready, image=image, box=absolute, confirmed=confirmed)
                     else:
-                        gate.reset()
-                        cv_localizer.reset()
+                        reset()
                     self.result.emit(dict(payload, capture_revision=revision))
                     self.stop_event.wait(max(.02, .10 - (time.monotonic() - started)))
         except Exception as exc:

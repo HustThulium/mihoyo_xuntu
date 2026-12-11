@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
 import time
 import cv2
@@ -38,6 +39,14 @@ def gray(image):
     return cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
 
 
+def minimap_features(detector, query):
+    scale = min(1.0, 900 / max(query.shape[:2]))
+    work = cv2.resize(query, None, fx=scale, fy=scale) if scale < 1 else query
+    keypoints, descriptors = detector.detectAndCompute(gray(work), minimap_mask(work))
+    points = np.array([p.pt for p in keypoints], np.float32).reshape(-1, 2) / scale
+    return points, descriptors, query.shape
+
+
 class Localizer:
     """Independent SIFT + FLANN + robust similarity registration.
 
@@ -74,28 +83,28 @@ class Localizer:
 
     def locate(self, query):
         start = time.perf_counter()
+        result = self.locate_features(*minimap_features(self.detector, query))
+        result.elapsed_ms = (time.perf_counter() - start) * 1000
+        return result
+
+    def locate_features(self, points, descriptors, shape):
         self.frames += 1
-        scale = min(1.0, 900 / max(query.shape[:2]))
-        work = cv2.resize(query, None, fx=scale, fy=scale) if scale < 1 else query
-        mask = minimap_mask(work)
-        keypoints, descriptors = self.detector.detectAndCompute(gray(work), mask)
-        points = np.array([p.pt for p in keypoints], np.float32).reshape(-1, 2) / scale
         result = Match(reason="地形特征不足，请换清晰底图或辅助校准")
         if descriptors is not None and len(points) >= 8 and self.full_matcher is not None:
             # Reacquisition periodically uses the whole saved region as a guard
             # against locking onto a repeated nearby texture indefinitely.
             if self.previous is not None and self.failures < 3 and self.frames % 30:
-                h, w = query.shape[:2]
+                h, w = shape[:2]
                 center = transform_points([[w / 2, h / 2]], self.previous)[0]
                 factor = np.linalg.norm(self.previous[:, 0])
                 radius = factor * max(w, h) * (0.85 + self.failures * 0.4)
                 chosen = np.where((np.abs(self.points - center) < radius).all(axis=1))[0]
                 if len(chosen) >= 12:
                     matcher = self._make_matcher(self.descriptors[chosen])
-                    result = self._match(points, descriptors, self.points[chosen], matcher, query.shape)
+                    result = self._match(points, descriptors, self.points[chosen], matcher, shape)
                     result.scope = "附近"
             if not result.ok:
-                result = self._match(points, descriptors, self.points, self.full_matcher, query.shape)
+                result = self._match(points, descriptors, self.points, self.full_matcher, shape)
             if result.ok:
                 self.previous = result.matrix.copy()
                 self.failures = 0
@@ -103,7 +112,6 @@ class Localizer:
                 self.failures += 1
                 if self.failures >= 3:
                     self.previous = None
-        result.elapsed_ms = (time.perf_counter() - start) * 1000
         return result
 
     def register_route(self, image):
@@ -210,3 +218,55 @@ class PoseGate:
             return True
         self.pending = match.matrix.copy()
         return False
+
+
+class GroupLocalizer:
+    """Track current matches every frame and rotate through the other maps."""
+
+    def __init__(self, localizers):
+        self.localizers = localizers
+        self.gates = [PoseGate() for _ in localizers]
+        self.search_order = deque(range(len(localizers)))
+        self.frame = 0
+
+    def reset(self):
+        for localizer, gate in zip(self.localizers, self.gates):
+            localizer.reset()
+            gate.reset()
+
+    def locate(self, image):
+        start = time.perf_counter()
+        self.frame += 1
+        features = minimap_features(self.localizers[0].detector, image)
+        priority = {i for i, gate in enumerate(self.gates) if gate.last is not None or gate.pending is not None}
+        matches, ready = [], {}
+
+        def check(index):
+            match = self.localizers[index].locate_features(*features)
+            matches.append(match)
+            if self.gates[index].accept(match, image.shape):
+                ready[index] = match
+
+        for index in sorted(priority):
+            check(index)
+
+        # Reserve a periodic discovery slot even with a stable match, so
+        # entering an overlap can introduce another layer. Search faster on loss.
+        remaining = int(self.frame % 2 == 0) if ready else 3
+        searched = 0
+        if len(features[0]) >= 8 and remaining:
+            for _ in range(len(self.search_order)):
+                index = self.search_order[0]
+                if index in priority:
+                    self.search_order.rotate(-1)
+                    continue
+                if searched == remaining or (searched and time.perf_counter() - start >= .075):
+                    break
+                self.search_order.rotate(-1)
+                check(index)
+                searched += 1
+
+        best = max(ready.values() or matches, key=lambda match: (match.ok, match.inliers),
+                   default=Match(reason="地形特征不足，等待区域匹配"))
+        best.elapsed_ms = (time.perf_counter() - start) * 1000
+        return best, ready

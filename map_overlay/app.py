@@ -3,7 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 import time
 
-from PySide6.QtCore import Qt, QTimer, QStandardPaths, QRectF, QSize, QSignalBlocker
+from PySide6.QtCore import QFile, Qt, QTimer, QStandardPaths, QRectF, QSize, QSignalBlocker
 from PySide6.QtGui import QPainter, QPixmap, QIcon, QKeySequence, QShortcut, QColor
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QHBoxLayout,
                               QVBoxLayout, QPushButton, QLabel, QFileDialog,
@@ -16,13 +16,14 @@ from .annotations import MAX_ERASER_DIAMETER, affine_transform, paint_minimap
 from .capture import CapturePause, TrackingWorker, PreviewWorker, grab
 from .geometry import inverse
 from .project import Project, read_image
+from .route_group import Region, RouteGroup
 from .route_import import RouteExtraction
 from .route_import_ui import RouteAreaDialog, RouteMatchDialog, RoutePreviewDialog
 from .settings import MinimapPosition, MinimapSettings, portable_settings_path
 from .settings_ui import SettingsDialog
 from .theme import apply_theme, segmented_buttons
 from .vision import Localizer
-from .widgets import (AnnotationView, RegionDialog, CalibrationDialog,
+from .widgets import (AnnotationView, RegionDialog, RegionGroupPanel, CalibrationDialog,
                       RouteOverlay, MinimapSettingsDialog, ink_size_control, qimage)
 
 
@@ -36,24 +37,28 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(APP_TITLE)
         QApplication.instance().setWindowIcon(QIcon(str(APP_ICON_PATH)))
         self.resize(1240, 830)
-        self.project = None
-        self.project_path = None
-        self.dirty = False
+        self.region = Region()
+        self.group = None
+        self.group_mode = False
+        self.tracking_regions = ()
+        self.overlay_regions = ()
+        self.visible_regions = ()
         self.busy = False
         self.localizer = None
         self.worker = None
         self.preview_worker = None
         self.preview_generation = 0
         self.live_preview_image = None
-        self.seed = None
         self.generation = 0
         self.last_visible = 0.0
         self.capture_pause = CapturePause()
         self.screenshot_pending = False
         self.last_preview = None
         self.last_preview_matrix = None
+        self.last_preview_layers = ()
         self.minimap_preview = None
         self.preview_at = 0
+        self.group_preview_at = 0
         legacy_path = None
         if settings_path is None:
             settings_path = portable_settings_path()
@@ -75,6 +80,35 @@ class MainWindow(QMainWindow):
         self.watchdog.start(60)
         QShortcut(QKeySequence("Ctrl+S"), self, activated=self.save_project)
         QShortcut(QKeySequence("Ctrl+Z"), self, activated=self.canvas.undo)
+
+    @property
+    def project(self):
+        return self.region.project
+
+    @project.setter
+    def project(self, project):
+        self.region.project = project
+        self.refresh_annotation_controls()
+
+    @property
+    def project_path(self):
+        return self.region.path
+
+    @property
+    def dirty(self):
+        return self.region.dirty
+
+    @dirty.setter
+    def dirty(self, dirty):
+        self.region.dirty = dirty
+
+    @property
+    def seed(self):
+        return self.region.seed
+
+    @seed.setter
+    def seed(self, seed):
+        self.region.seed = seed
 
     def build_ui(self):
         root = QWidget()
@@ -165,21 +199,25 @@ class MainWindow(QMainWindow):
         self.minimap_status.setWordWrap(True)
         controls.addWidget(self.minimap_status)
         section("区域与路线")
-        row = QHBoxLayout()
-        new = QPushButton("新建区域")
-        new.setToolTip("从游戏大地图建立区域")
-        new.clicked.connect(self.new_capture)
-        row.addWidget(new, 1)
-        open_region = QPushButton("打开区域")
-        open_region.clicked.connect(self.open_project)
-        row.addWidget(open_region, 1)
-        controls.addLayout(row)
-        self.import_route_button = QPushButton("导入路线图…")
-        self.import_route_button.clicked.connect(self.import_route)
-        controls.addWidget(self.import_route_button)
+        modes, self.session_modes = segmented_buttons(("单区域模式", "区域组模式"), "区域模式")
+        for mode, button in enumerate(self.session_modes):
+            button.clicked.connect(lambda _, grouped=bool(mode): self.switch_mode(grouped))
+        controls.addWidget(modes)
+        self.group_panel = RegionGroupPanel()
+        self.group_panel.selected.connect(self.select_region)
+        self.group_panel.removed.connect(self.delete_region)
+        self.group_panel.create_region.connect(lambda: self.new_capture(into_group=True))
+        self.group_panel.add_region.connect(self.add_existing_region)
+        controls.addWidget(self.group_panel)
+        self.new_button = QPushButton("新建区域")
+        self.new_button.clicked.connect(self.new_session)
+        controls.addWidget(self.new_button)
+        self.open_button = QPushButton("打开区域")
+        self.open_button.clicked.connect(self.open_session)
+        controls.addWidget(self.open_button)
         self.save_button = QPushButton("保存区域")
         self.save_button.setObjectName("primary")
-        self.save_button.setToolTip("保存区域（Ctrl+S）")
+        self.save_button.setToolTip("Ctrl+S")
         self.save_button.clicked.connect(self.save_project)
         controls.addWidget(self.save_button)
 
@@ -248,6 +286,7 @@ class MainWindow(QMainWindow):
         self.area_label = QLabel("路线编辑")
         self.area_label.setObjectName("regionTitle")
         self.area_label.setMinimumWidth(1)
+        self.area_label.setTextFormat(Qt.TextFormat.PlainText)
         region.addWidget(self.area_label)
         self.area_status = QLabel()
         self.area_status.setObjectName("muted")
@@ -267,13 +306,14 @@ class MainWindow(QMainWindow):
         empty.setObjectName("emptyMap")
         placeholder = QVBoxLayout(empty)
         placeholder.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        empty_title = QLabel("还没有区域", alignment=Qt.AlignmentFlag.AlignCenter)
-        empty_title.setObjectName("emptyMapTitle")
-        placeholder.addWidget(empty_title)
-        empty_hint = QLabel("从游戏大地图新建区域，或打开已有区域文件。", alignment=Qt.AlignmentFlag.AlignCenter)
-        empty_hint.setObjectName("muted")
-        empty_hint.setWordWrap(True)
-        placeholder.addWidget(empty_hint)
+        self.empty_title = QLabel("还没有区域", alignment=Qt.AlignmentFlag.AlignCenter)
+        self.empty_title.setObjectName("emptyMapTitle")
+        placeholder.addWidget(self.empty_title)
+        self.empty_hint = QLabel("从游戏大地图新建区域，或打开已有区域文件。", alignment=Qt.AlignmentFlag.AlignCenter)
+        self.empty_hint.setObjectName("muted")
+        self.empty_hint.setWordWrap(True)
+        placeholder.addWidget(self.empty_hint)
+        self.empty_map = empty
         self.map_stack.addWidget(empty)
         self.map_stack.addWidget(self.canvas)
         content.addWidget(self.map_stack, 1)
@@ -313,6 +353,11 @@ class MainWindow(QMainWindow):
         self.preview_caption.setObjectName("muted")
         self.preview_caption.setWordWrap(True)
         info.addWidget(self.preview_caption)
+        self.preview_regions = QLabel()
+        self.preview_regions.setTextFormat(Qt.TextFormat.PlainText)
+        self.preview_regions.setWordWrap(True)
+        self.preview_regions.hide()
+        info.addWidget(self.preview_regions)
         details_button = QPushButton("定位详情  +")
         details_button.setCheckable(True)
         info.addWidget(details_button, alignment=Qt.AlignmentFlag.AlignLeft)
@@ -360,6 +405,9 @@ class MainWindow(QMainWindow):
         self.eraser_size = ink_size_control("直径", MAX_ERASER_DIAMETER, self.canvas.eraser_diameter)
         self.eraser_size.valueChanged.connect(self.canvas.set_eraser_diameter)
         tools.addWidget(self.eraser_size)
+        self.import_route_button = QPushButton("导入路线图…")
+        self.import_route_button.clicked.connect(self.import_route)
+        tools.addWidget(self.import_route_button)
         tools.addStretch(1)
 
         display, (_, ink_only) = segmented_buttons(("叠加底图", "只看墨迹"), "显示内容")
@@ -407,7 +455,7 @@ class MainWindow(QMainWindow):
     def target_changed(self):
         if self.worker is not None:
             self.stop_tracking(show=False)
-        self.seed = None
+        self.reset_calibration()
         self.update_minimap_status()
         self.live_preview_image = None
         self.preview_caption.setText("实时同步等待新窗口画面")
@@ -431,8 +479,8 @@ class MainWindow(QMainWindow):
         self.ink_percentage.setText(f"{value}%")
         self.overlay.ink_opacity = value / 100
         self.overlay.update()
-        if self.last_preview_matrix is not None:
-            self.update_preview(self.last_preview, self.last_preview_matrix)
+        if self.last_preview_matrix is not None or self.last_preview_layers:
+            self.redraw_preview()
 
     def save_ink_opacity(self, value):
         try:
@@ -504,7 +552,9 @@ class MainWindow(QMainWindow):
     def sync_preview(self):
         target = self.targets.currentData()
         position = self.minimap_settings.position
-        active = bool(self.minimap_settings.preview_enabled and target and position and not self.busy)
+        group_tracking = self.group_mode and self.worker is not None
+        active = bool(self.minimap_settings.preview_enabled and target and position and
+                      not self.busy and not group_tracking)
         if (active and self.preview_worker is not None and
                 self.preview_worker.hwnd == target and self.preview_worker.position == position):
             return
@@ -517,6 +567,8 @@ class MainWindow(QMainWindow):
                 self.preview_caption.setText("实时同步等待选择游戏窗口")
             elif not position:
                 self.preview_caption.setText("实时同步等待设置小地图位置")
+            elif group_tracking:
+                self.preview_caption.setText("小地图匹配预览 · 等待下一帧")
             else:
                 self.preview_caption.setText("实时同步已暂停：正在设置或绘制")
             return
@@ -550,9 +602,13 @@ class MainWindow(QMainWindow):
                 self.preview_caption.setText("实时同步已暂停：画面过期或窗口状态变化")
 
     def confirm_discard(self):
-        if not self.dirty:
+        regions = self.group.regions if self.group is not None else (self.region,)
+        count = sum(region.dirty for region in regions)
+        if not count:
             return True
-        answer = QMessageBox.question(self, "保存修改", "当前区域有未保存修改，是否先保存？",
+        message = (f"当前区域组有 {count} 个区域尚未保存，是否先保存？" if self.group_mode
+                   else "当前区域有未保存修改，是否先保存？")
+        answer = QMessageBox.question(self, "保存修改", message,
                                       QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Discard | QMessageBox.StandardButton.Cancel,
                                       QMessageBox.StandardButton.Save)
         if answer == QMessageBox.StandardButton.Save:
@@ -560,21 +616,58 @@ class MainWindow(QMainWindow):
         return answer == QMessageBox.StandardButton.Discard
 
     def set_project(self, project, path=None):
-        self.stop_tracking(show=False)
-        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-        try:
-            self.localizer = Localizer(project.image)
-            self.project, self.project_path = project, path
-            self.seed = None
-            self.canvas.set_project(project)
-        finally:
-            QApplication.restoreOverrideCursor()
-        self.dirty = path is None
-        self.map_stack.setCurrentWidget(self.canvas)
+        return self.set_session(region=Region(project, Path(path) if path else None, dirty=path is None))
+
+    def set_session(self, *, region=None, group=None, group_mode=False):
+        if not self.stop_tracking(show=False):
+            return False
+        self.group, self.group_mode = group, group_mode
+        self.session_modes[int(group_mode)].setChecked(True)
+        suffix = "区域组" if group_mode else "区域"
+        for button, action in ((self.new_button, "新建"), (self.open_button, "打开"), (self.save_button, "保存")):
+            button.setText(action + suffix)
+        self.group_panel.set_group(group)
+        if group is not None and group.regions:
+            region = group.regions[0]
+        self.select_region(region or Region())
+        self.sync_preview()
+        return True
+
+    def switch_mode(self, group_mode):
+        if group_mode == self.group_mode:
+            return
+        if self.busy or not self.confirm_discard() or not self.set_session(group_mode=group_mode):
+            self.session_modes[int(self.group_mode)].setChecked(True)
+
+    def select_region(self, region):
+        if region is self.region:
+            return
+        self.region = region
+        self.localizer = None
+        project = region.project
+        self.canvas.set_project(project, region.edits)
+        region.edits = self.canvas.edits
+        self.map_stack.setCurrentWidget(self.canvas if project else self.empty_map)
         self.refresh_annotation_controls()
         self.update_label()
-        self.state.setText("底图已准备 · 可以绘制或导入路线")
-        self.metrics.setText(f"底图 {project.image.shape[1]} × {project.image.shape[0]} · 特征点 {len(self.localizer.points)}")
+        if self.worker is not None:
+            return
+        if project is not None:
+            h, w = project.image.shape[:2]
+            self.state.setText("底图已准备 · 可以绘制或导入路线")
+            self.metrics.setText(f"底图 {w} × {h}")
+        else:
+            if self.group is not None:
+                self.empty_title.setText("当前组没有区域")
+                self.empty_hint.setText("新建区域，或添加已有区域文件。")
+            elif self.group_mode:
+                self.empty_title.setText("还没有区域组")
+                self.empty_hint.setText("新建区域组，或打开已有的组文件夹。")
+            else:
+                self.empty_title.setText("还没有区域")
+                self.empty_hint.setText("从游戏大地图新建区域，或打开已有区域文件。")
+            self.state.setText("等待准备地图")
+            self.metrics.clear()
         self.detail.clear()
         if self.live_preview_image is not None:
             self.update_preview(self.live_preview_image, None)
@@ -586,7 +679,25 @@ class MainWindow(QMainWindow):
             self.preview_caption.setText("小地图预览")
             self.last_preview = None
             self.last_preview_matrix = None
+            self.last_preview_layers = ()
         self.update_minimap_status()
+
+    def editor_localizer(self):
+        if self.localizer is None:
+            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+            try:
+                self.localizer = Localizer(self.project.image)
+            finally:
+                QApplication.restoreOverrideCursor()
+        return self.localizer
+
+    def reset_calibration(self):
+        self.seed = None
+        if self.group is not None:
+            for region in self.group.regions:
+                region.seed = None
+        if self.localizer is not None:
+            self.localizer.reset()
 
     def update_label(self):
         if self.project:
@@ -597,14 +708,20 @@ class MainWindow(QMainWindow):
                 status += f" · {len(self.project.markers)} 个标记"
             self.area_status.setText(status)
             self.area_status.show()
-            self.undo_button.setEnabled(bool(self.canvas.edits and self.canvas.edits.history))
+        else:
+            self.area_label.setText("路线编辑")
+            self.area_label.setToolTip("")
+            self.area_status.hide()
+        self.undo_button.setEnabled(bool(self.canvas.edits and self.canvas.edits.history))
+        self.group_panel.update_rows(self.region, self.visible_regions)
 
     def annotations_changed(self):
         if self.project:
             self.dirty = True
             self.update_label()
             if self.last_preview is not None:
-                self.update_preview(self.last_preview, self.last_preview_matrix)
+                self.redraw_preview()
+            self.overlay.update()
 
     def change_canvas_mode(self, mode):
         self.canvas.set_mode(mode)
@@ -619,6 +736,7 @@ class MainWindow(QMainWindow):
         self.eraser_size.setVisible(self.canvas.mode == "erase")
         self.import_route_button.setEnabled(active)
         self.save_button.setEnabled(active)
+        self.track_button.setEnabled(active or self.worker is not None)
         self.undo_button.setEnabled(bool(self.canvas.edits and self.canvas.edits.history))
         self.refresh_brush_color()
 
@@ -646,7 +764,7 @@ class MainWindow(QMainWindow):
                     selected = source[y:y+h, x:x+w]
                 QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
                 try:
-                    match = self.localizer.register_route(selected)
+                    match = self.editor_localizer().register_route(selected)
                 except ValueError:
                     match = None
                 finally:
@@ -725,8 +843,94 @@ class MainWindow(QMainWindow):
 
         QTimer.singleShot(500, capture)
 
-    def new_capture(self):
-        if not self.confirm_discard():
+    def new_session(self):
+        if self.group_mode:
+            self.new_group()
+        else:
+            self.new_capture()
+
+    def open_session(self):
+        if self.group_mode:
+            self.open_group()
+        else:
+            self.open_project()
+
+    def new_group(self):
+        if self.busy:
+            return
+        parent = QFileDialog.getExistingDirectory(self, "选择区域组保存位置")
+        if not parent:
+            return
+        name, accepted = QInputDialog.getText(self, "新建区域组", "区域组名称")
+        if not accepted or not self.confirm_discard() or not self.stop_tracking(show=False):
+            return
+        try:
+            group = RouteGroup.create(parent, name)
+            self.set_session(group=group, group_mode=True)
+        except Exception as exc:
+            self.error(exc)
+
+    def open_group(self, path=None):
+        if self.busy:
+            return
+        path = path or QFileDialog.getExistingDirectory(self, "打开区域组")
+        if not path or not self.confirm_discard():
+            return
+        try:
+            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+            try:
+                group = RouteGroup.load(path)
+            finally:
+                QApplication.restoreOverrideCursor()
+        except Exception as exc:
+            self.error(exc)
+            return
+        if self.set_session(group=group, group_mode=True) and group.regions:
+            self.select_project_target(group.regions[0].project)
+
+    def add_existing_region(self):
+        if self.group is None or self.busy:
+            return
+        path = self.choose_file("添加已有区域", "循图区域 (*.routepack)")
+        if not path or not self.stop_tracking(show=False):
+            return
+        try:
+            self.group_changed(self.group.copy_region(path))
+        except Exception as exc:
+            self.error(exc)
+
+    def delete_region(self, region):
+        if self.busy or self.group is None or region not in self.group.regions:
+            return
+        message = (f"将把「{region.path.name}」移到回收站。" if region.path else
+                   f"将从区域组移除「{region.project.name}」。")
+        if region.dirty:
+            message += "\n该区域有未保存的修改。"
+        answer = QMessageBox.question(self, "删除区域", message,
+                                      QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+                                      QMessageBox.StandardButton.Cancel)
+        if answer != QMessageBox.StandardButton.Yes or not self.stop_tracking(show=False):
+            return
+        if region.path is not None:
+            file = QFile(str(region.path))
+            if not file.moveToTrash():
+                self.error(ValueError(f"无法将 {region.path.name} 移到回收站。\n{file.errorString()}"))
+                return
+        self.group.regions.remove(region)
+        if region is self.region:
+            self.group_changed(self.group.regions[0] if self.group.regions else Region())
+        else:
+            self.group_changed(self.region)
+
+    def group_changed(self, selected):
+        self.group_panel.set_group(self.group)
+        self.select_region(selected)
+        self.update_label()
+
+    def new_capture(self, *, into_group=False):
+        if self.busy or (into_group and self.group is None):
+            return
+        if not into_group and not self.confirm_discard():
             return
 
         def received(image, _box):
@@ -740,27 +944,41 @@ class MainWindow(QMainWindow):
             selected = image[y:y+h, x:x+w].copy()
             project = Project(selected, name.strip() or "未命名区域")
             project.target_title = self.targets.currentText()
-            self.set_project(project)
+            if into_group:
+                region = Region(project, dirty=True)
+                self.group.regions.append(region)
+                self.group_changed(region)
+            else:
+                self.set_project(project)
 
         self.capture_action(received)
 
     def open_project(self, path=None):
-        if not self.confirm_discard():
+        if self.busy or not self.confirm_discard():
             return
         if not path or isinstance(path, bool):
             path = self.choose_file("打开区域", "循图区域 (*.routepack)")
         if path:
             try:
                 project = Project.load(path)
-                self.set_project(project, path)
-                match = self.targets.findText(project.target_title)
-                if match >= 0:
-                    self.targets.setCurrentIndex(match)
+                if self.set_project(project, path):
+                    self.select_project_target(project)
             except Exception as exc:
                 self.error(exc)
 
+    def select_project_target(self, project):
+        match = self.targets.findText(project.target_title)
+        if match >= 0:
+            self.targets.setCurrentIndex(match)
+
     def save_project(self):
         try:
+            if self.group_mode:
+                if self.group is None or not self.group.regions:
+                    return False
+                saved = self.group.save()
+                self.statusBar().showMessage(f"已保存 {saved} 个区域" if saved else "区域组已保存", 4000)
+                return True
             self.require_project()
             path = self.project_path
             if not path:
@@ -768,17 +986,19 @@ class MainWindow(QMainWindow):
                                         filename=self.project.name + ".routepack")
             if not path:
                 return False
-            if not str(path).lower().endswith(".routepack"):
-                path += ".routepack"
+            path = Path(path)
+            if path.suffix.lower() != ".routepack":
+                path = path.with_name(path.name + ".routepack")
             self.project.save(path)
-            self.project_path = path
+            self.region.path = path
             self.dirty = False
-            self.update_label()
             self.statusBar().showMessage(f"已保存：{path}", 4000)
             return True
         except Exception as exc:
             self.error(exc)
             return False
+        finally:
+            self.update_label()
 
     def open_settings(self, checked=False):
         if self.busy or self.settings_dialog.isVisible():
@@ -810,9 +1030,7 @@ class MainWindow(QMainWindow):
             return False
         first_selection = self.minimap_settings.position is None
         self.minimap_settings.save_position(position)
-        self.seed = None
-        if self.localizer:
-            self.localizer.reset()
+        self.reset_calibration()
         self.minimap_preview = preview_image.copy()
         self.live_preview_image = None
         self.update_preview(self.minimap_preview, None, "位置设置成功 · 框选截图")
@@ -858,8 +1076,9 @@ class MainWindow(QMainWindow):
             dialog = CalibrationDialog(self.project.image, mini)
             if dialog.exec() == QDialogAccepted:
                 self.seed = dialog.matrix
-                self.localizer.reset(self.seed)
-                match = self.localizer.locate(mini)
+                localizer = self.editor_localizer()
+                localizer.reset(self.seed)
+                match = localizer.locate(mini)
                 self.show_match(mini, match)
                 self.detail.clear()
                 if not match.ok:
@@ -880,16 +1099,25 @@ class MainWindow(QMainWindow):
             box = native.client_box(target)
             native.monitor_for(box)
             position = self.minimap_settings.require_position(box[2:])
-            if not self.project.has_annotations:
+            regions = tuple(self.group.regions) if self.group is not None else (self.region,)
+            if not any(region.project.has_annotations for region in regions):
                 raise ValueError("请先绘制或导入路线墨迹，再开始叠加。")
+            options = {}
+            if self.group_mode:
+                if not self.stop_preview():
+                    return
+                self.tracking_regions = regions
+                options["regions"] = tuple((region.project.image, region.seed) for region in regions)
             self.generation += 1
             self.worker = TrackingWorker(self.project.image, target, position, self.generation, self.seed,
-                                         self.capture_pause)
+                                         self.capture_pause, **options)
             self.worker.result.connect(self.receive_frame)
             self.worker.start()
             self.track_button.setText("停止叠加")
             self.screenshot_button.setEnabled(True)
             self.state.setText("正在建立实时定位…")
+            if self.group_mode:
+                self.sync_preview()
             if self.minimap_settings.minimize_on_tracking:
                 self.showMinimized()
                 native.focus(target)
@@ -899,9 +1127,12 @@ class MainWindow(QMainWindow):
     def stop_tracking(self, show=True):
         self.end_screenshot_mode()
         self.screenshot_button.setEnabled(False)
-        self.overlay.hide()
+        self.hide_overlay()
         self.overlay.project = None
+        self.overlay.layers = ()
+        self.overlay_regions = ()
         self.last_visible = 0
+        group_tracking = bool(self.tracking_regions)
         if self.worker:
             self.generation += 1
             self.worker.stop()
@@ -911,7 +1142,10 @@ class MainWindow(QMainWindow):
             self.worker.deleteLater()
             self.worker = None
             self.state.setText("叠加已停止")
+        self.tracking_regions = ()
         self.track_button.setText("开始叠加")
+        if group_tracking:
+            self.sync_preview()
         if show:
             self.restore_window()
         return True
@@ -951,7 +1185,7 @@ class MainWindow(QMainWindow):
         self.last_visible = time.monotonic()
         self.screenshot_button.setText("退出截图模式")
         self.state.setText("截图模式 · 路线已冻结，可以截图")
-        if self.preview_worker is not None:
+        if self.preview_worker is not None or self.group_mode:
             self.preview_caption.setText("截图模式 · 实时同步已暂停")
 
     def end_screenshot_mode(self):
@@ -961,14 +1195,16 @@ class MainWindow(QMainWindow):
         if not self.capture_pause.paused:
             return
         restored = self.overlay.set_capture_excluded(True)
-        self.overlay.hide()
+        self.hide_overlay()
         if not restored:
             # Discard the HWND before resuming if Windows could not restore its exclusion.
             self.overlay.destroy()
         self.last_visible = 0
         self.capture_pause.set_paused(False)
+        if self.last_preview_layers:
+            self.update_preview(self.last_preview, None)
         self.state.setText("截图模式已结束 · 正在恢复定位")
-        if self.preview_worker is not None:
+        if self.preview_worker is not None or self.group_mode:
             self.preview_caption.setText("实时同步 · 等待下一帧")
 
     def overlay_box_matches(self, box):
@@ -982,6 +1218,21 @@ class MainWindow(QMainWindow):
         if current and position.matches(current[2:]):
             return position.absolute_box(current)
         return None
+
+    def set_visible_regions(self, regions):
+        if regions == self.visible_regions:
+            return
+        self.visible_regions = regions
+        self.group_panel.update_rows(self.region, regions)
+        if regions:
+            self.preview_regions.setText("正在显示：" + "、".join(region.project.name for region in regions))
+        self.preview_regions.setVisible(bool(regions))
+
+    def hide_overlay(self):
+        self.overlay.hide()
+        self.set_visible_regions(())
+        if self.last_preview_layers and not self.capture_pause.paused:
+            self.update_preview(self.last_preview, None)
 
     def receive_frame(self, payload):
         if payload["generation"] != self.generation or self.worker is None:
@@ -997,25 +1248,53 @@ class MainWindow(QMainWindow):
         fresh = now - payload["time"] <= .35
         visible = (payload["ready"] and fresh and native.foreground_is(self.worker.hwnd) and
                    self.overlay_box_matches(payload["box"]))
+        regions, layers = (), ()
+        if visible and self.group_mode:
+            confirmed = payload.get("confirmed", {})
+            located = [(region, confirmed[i].matrix) for i, region in enumerate(self.tracking_regions)
+                       if i in confirmed and region.project.has_annotations]
+            regions = tuple(region for region, _ in located)
+            layers = tuple((region.project, matrix) for region, matrix in located)
+            visible = bool(layers)
+        regions_changed = regions != self.visible_regions
         if visible:
             try:
-                self.overlay.display(payload["box"], self.project, match.matrix)
+                if self.group_mode:
+                    self.overlay.display_layers(payload["box"], layers)
+                    self.overlay_regions = regions
+                    self.set_visible_regions(regions)
+                else:
+                    self.overlay.display(payload["box"], self.project, match.matrix)
                 self.last_visible = payload["time"]
             except Exception as exc:
                 self.stop_tracking()
                 self.error(exc)
                 return
+        else:
+            self.hide_overlay()
+        if payload["image"] is not None and now - self.preview_at > .25:
+            self.show_match(payload["image"], match, display_matrix=visible, update_image=False)
+            self.preview_at = now
+        if (self.group_mode and self.minimap_settings.preview_enabled and fresh and payload["image"] is not None
+                and (regions_changed or self.screenshot_pending or now - self.group_preview_at > .25)):
+            self.live_preview_image = payload["image"]
+            self.update_preview(payload["image"], None, "小地图匹配预览", layers=layers)
+            self.group_preview_at = now
+        if visible:
+            self.state.setText(f"实时叠加 · {len(regions)} 个区域" if self.group_mode else "实时定位 · 已显示覆盖层")
             if self.screenshot_pending:
                 self.begin_screenshot_mode()
                 return
         else:
-            self.overlay.hide()
-        if payload["image"] is not None and now - self.preview_at > .25:
-            self.show_match(payload["image"], match, display_matrix=visible, update_image=False)
-            self.preview_at = now
-        self.state.setText(match.reason if not match.ok else
-                           ("实时定位 · 已显示覆盖层" if visible else
-                            ("处理延迟过大，已隐藏覆盖层" if not fresh else "正在确认定位，覆盖层暂时隐藏")))
+            status = match.reason
+            if match.ok:
+                if not fresh:
+                    status = "处理延迟过大，已隐藏覆盖层"
+                elif self.group_mode:
+                    status = "等待有路线的区域通过定位确认"
+                else:
+                    status = "正在确认定位，覆盖层暂时隐藏"
+            self.state.setText(status)
         self.update_minimap_status()
 
     def expire_overlay(self):
@@ -1025,7 +1304,9 @@ class MainWindow(QMainWindow):
         elif self.overlay.isVisible() and (
                 now - self.last_visible > .35 or not self.overlay_box_matches(self.overlay.capture_box) or
                 not native.foreground_is(self.worker.hwnd)):
-            self.overlay.hide()
+            self.hide_overlay()
+            if self.group_mode:
+                self.state.setText("等待有效定位 · 覆盖层已隐藏")
 
     def update_frozen_overlay(self, now):
         box = self.current_overlay_box()
@@ -1035,13 +1316,14 @@ class MainWindow(QMainWindow):
                 try:
                     self.overlay.display_frozen(box)
                 except (OSError, ValueError):
-                    self.overlay.hide()
+                    self.hide_overlay()
                     self.state.setText("截图模式 · 暂时无法显示路线")
                 else:
+                    self.set_visible_regions(self.overlay_regions)
                     self.state.setText("截图模式 · 路线已冻结，可以截图")
         # Give the screenshot picker time to freeze the desktop when it takes focus.
         elif self.overlay.isVisible() and (box != self.overlay.capture_box or now - self.last_visible > .5):
-            self.overlay.hide()
+            self.hide_overlay()
             self.state.setText("截图模式 · 等待游戏窗口")
 
     def show_match(self, image, match, display_matrix=True, update_image=True):
@@ -1051,17 +1333,24 @@ class MainWindow(QMainWindow):
         if update_image:
             self.update_preview(image, match.matrix if display_matrix else None, "小地图匹配预览")
 
-    def update_preview(self, image, matrix, caption=None):
+    def redraw_preview(self):
+        self.update_preview(self.last_preview, self.last_preview_matrix, layers=self.last_preview_layers)
+
+    def update_preview(self, image, matrix, caption=None, *, layers=()):
         if caption is not None:
             self.preview_caption.setText(caption)
         self.last_preview = image
         self.last_preview_matrix = matrix
+        self.last_preview_layers = layers
         rendered = qimage(image)
         if matrix is not None and self.project:
+            layers = ((self.project, matrix),)
+        if layers:
             h, w = image.shape[:2]
             with QPainter(rendered) as painter:
-                paint_minimap(painter, self.project, affine_transform(inverse(matrix)), QRectF(0, 0, w, h),
-                              ink_opacity=self.overlay.ink_opacity)
+                for project, transform in layers:
+                    paint_minimap(painter, project, affine_transform(inverse(transform)), QRectF(0, 0, w, h),
+                                  ink_opacity=self.overlay.ink_opacity)
         self.preview.setPixmap(QPixmap.fromImage(rendered).scaled(204, 204, Qt.AspectRatioMode.KeepAspectRatio,
                                                                   Qt.TransformationMode.SmoothTransformation))
 
@@ -1079,8 +1368,9 @@ class MainWindow(QMainWindow):
                 return
             x, y, w, h = selector.rect
             query = image[y:y+h, x:x+w].copy()
-            self.localizer.reset()
-            self.show_match(query, self.localizer.locate(query))
+            localizer = self.editor_localizer()
+            localizer.reset()
+            self.show_match(query, localizer.locate(query))
         except Exception as exc:
             self.error(exc)
 
@@ -1089,9 +1379,10 @@ class MainWindow(QMainWindow):
             return
         from .demo import make_demo, mini_at
         project = make_demo()
-        self.set_project(project)
+        if not self.set_project(project):
+            return
         mini, _ = mini_at(project.image)
-        self.show_match(mini, self.localizer.locate(mini))
+        self.show_match(mini, self.editor_localizer().locate(mini))
         self.detail.setText("这是程序生成的合成地图，用于检查编辑、定位预览和保存流程。\n演示结果不代表真实游戏定位精度。要测试游戏，请建立实际区域。")
 
     def choose_color(self):

@@ -9,7 +9,7 @@ from PySide6.QtGui import (QImage, QPixmap, QPainter, QPainterPath, QPen, QColor
                            QBrush, QGuiApplication, QTransform, QFont)
 from PySide6.QtWidgets import (QWidget, QDialog, QVBoxLayout, QHBoxLayout, QLabel, QFrame,
                               QPushButton, QDialogButtonBox, QGraphicsView,
-                              QGraphicsScene, QSpinBox)
+                              QGraphicsScene, QSpinBox, QButtonGroup, QScrollArea, QSizePolicy)
 
 from .annotations import (AnnotationEdits, Stroke, INK_WIDTH, ERASER_DIAMETER,
                           affine_transform, erase_ink, marker_rect, paint_annotations, paint_minimap)
@@ -187,13 +187,17 @@ class AnnotationView(ImageView):
         self.drag_start = None
         self.dragged_marker = None
 
-    def set_project(self, project):
+    def set_project(self, project, edits=None):
         self.project = project
-        self.edits = AnnotationEdits(project)
+        self.edits = (edits or AnnotationEdits(project)) if project is not None else None
         self.placement_size = DEFAULT_MARKER_SIZE
         self.set_mode(self.mode)
-        self.set_image(project.image)
-        self.set_ink_only(self.ink_only)
+        if project is None:
+            self.scene().clear()
+            self.image = self.image_item = self.selection_item = self.selection = None
+        else:
+            self.set_image(project.image)
+            self.set_ink_only(self.ink_only)
 
     def set_mode(self, mode):
         super().set_mode(mode)
@@ -599,6 +603,93 @@ def logical_geometry(box):
                  round(w / ratio), round(h / ratio)), ratio
 
 
+class RegionGroupPanel(QFrame):
+    selected = Signal(object)
+    removed = Signal(object)
+    create_region = Signal()
+    add_region = Signal()
+
+    def __init__(self):
+        super().__init__()
+        self.setObjectName("previewTray")
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(6, 6, 6, 6)
+        header = QHBoxLayout()
+        self.title = QLabel()
+        self.title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.count = QLabel()
+        self.count.setObjectName("muted")
+        header.addWidget(self.title, 1)
+        header.addWidget(self.count)
+        layout.addLayout(header)
+        self.scroll = QScrollArea()
+        self.scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        layout.addWidget(self.scroll)
+        actions = QHBoxLayout()
+        new = QPushButton("新建新区域")
+        new.clicked.connect(self.create_region)
+        actions.addWidget(new, 1)
+        add = QPushButton("添加已有区域")
+        add.clicked.connect(self.add_region)
+        actions.addWidget(add, 1)
+        layout.addLayout(actions)
+        self.rows = {}
+        self.hide()
+
+    def set_group(self, group):
+        previous = self.scroll.takeWidget()
+        if previous is not None:
+            previous.deleteLater()
+        self.rows.clear()
+        self.setVisible(group is not None)
+        if group is None:
+            return
+        self.title.setText(group.folder.name or str(group.folder))
+        self.title.setToolTip(str(group.folder))
+        self.count.setText(f"{len(group.regions)} 个区域")
+        content = QWidget()
+        rows = QVBoxLayout(content)
+        rows.setContentsMargins(0, 0, 0, 0)
+        rows.setSpacing(2)
+        buttons = QButtonGroup(content)
+        for region in group.regions:
+            row = QHBoxLayout()
+            row.setSpacing(2)
+            name = region.project.name
+            select = QPushButton(name)
+            select.setObjectName("segment")
+            select.setCheckable(True)
+            select.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+            select.setToolTip(f"{name}\n{region.path.name}" if region.path else name)
+            select.clicked.connect(lambda _, item=region: self.selected.emit(item))
+            buttons.addButton(select)
+            row.addWidget(select, 1)
+            status = QLabel()
+            status.setObjectName("muted")
+            row.addWidget(status)
+            remove = QPushButton("删除")
+            remove.setAccessibleName(f"删除{name}")
+            remove.clicked.connect(lambda _, item=region: self.removed.emit(item))
+            row.addWidget(remove)
+            rows.addLayout(row)
+            self.rows[region] = (select, status)
+        self.scroll.setWidget(content)
+        self.scroll.setFixedHeight(min(rows.sizeHint().height(), 218))
+        self.scroll.setVisible(bool(self.rows))
+
+    def update_rows(self, selected, visible):
+        for region, (button, status) in self.rows.items():
+            button.setChecked(region is selected)
+            labels = []
+            if region.dirty:
+                labels.append("未保存")
+            if region in visible:
+                labels.append("游戏内显示")
+            status.setText("\n".join(labels))
+
+
 class RouteOverlay(QWidget):
     def __init__(self, ink_opacity=1.0):
         super().__init__(None, Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint |
@@ -608,15 +699,25 @@ class RouteOverlay(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
         self.project = None
         self.matrix = None
+        self.layers = ()
         self.pixel_size = (1, 1)
         self.pixel_ratio = 1.0
         self.ink_opacity = ink_opacity
         self.capture_box = None
 
     def display(self, box, project, query_to_ref):
-        self.position_at(box)
+        self.layers = ()
         self.project = project
         self.matrix = affine_transform(inverse(query_to_ref))
+        self.show_live(box)
+
+    def display_layers(self, box, layers):
+        self.project = None
+        self.layers = tuple((project, affine_transform(inverse(matrix))) for project, matrix in layers)
+        self.show_live(box)
+
+    def show_live(self, box):
+        self.position_at(box)
         if not self.isVisible():
             if not self.set_capture_excluded(True):
                 raise OSError("系统无法将叠加层排除出截屏，已停止显示，避免识别到覆盖内容自身。")
@@ -641,13 +742,14 @@ class RouteOverlay(QWidget):
         return native.set_capture_excluded(int(self.winId()), excluded)
 
     def paintEvent(self, _):
-        if self.project is None:
+        if self.project is None and not self.layers:
             return
         w, h = self.pixel_size
         frame = QRectF(0, 0, w, h)
         with QPainter(self) as painter:
             painter.scale(self.width() / w, self.height() / h)
-            paint_minimap(painter, self.project, self.matrix, frame, self.pixel_ratio, self.ink_opacity)
+            for project, matrix in self.layers or ((self.project, self.matrix),):
+                paint_minimap(painter, project, matrix, frame, self.pixel_ratio, self.ink_opacity)
             self.paint_watermark(painter, frame)
 
     def paint_watermark(self, painter, frame):

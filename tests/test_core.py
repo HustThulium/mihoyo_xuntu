@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import Mock, patch
 import zipfile
 
 import cv2
@@ -12,7 +13,8 @@ import numpy as np
 from map_overlay.demo import make_demo, mini_at
 from map_overlay.geometry import inverse, similarity, transform_points
 from map_overlay.project import Project
-from map_overlay.vision import Localizer, Match, PoseGate
+from map_overlay.route_group import Region, RouteGroup
+from map_overlay.vision import GroupLocalizer, Localizer, Match, PoseGate
 
 
 class GeometryTests(unittest.TestCase):
@@ -75,8 +77,52 @@ class VisionTests(unittest.TestCase):
         self.assertFalse(gate.accept(Match(matrix=far), image.shape))
         self.assertTrue(gate.accept(Match(matrix=far), image.shape))
 
+    def test_group_discovers_overlap_with_one_feature_extraction_and_bounded_search(self):
+        image, matrix = mini_at(self.project.image)
+        regions = [Mock() for _ in range(10)]
+        for region in regions:
+            region.locate_features.return_value = Match()
+        regions[0].locate_features.return_value = Match(matrix=matrix, inliers=20)
+        tracker = GroupLocalizer(regions)
+        features = (np.zeros((8, 2)), np.zeros((8, 128)), image.shape)
+        with patch("map_overlay.vision.minimap_features", return_value=features) as extract:
+            self.assertEqual(tracker.locate(image)[1], {})
+            self.assertEqual(set(tracker.locate(image)[1]), {0})
+            regions[8].locate_features.return_value = Match(matrix=matrix, inliers=18)
+            for frame in range(3, 24):
+                calls = sum(region.locate_features.call_count for region in regions)
+                _, confirmed = tracker.locate(image)
+                self.assertEqual(extract.call_count, frame)
+                self.assertLessEqual(sum(region.locate_features.call_count for region in regions) - calls, 3)
+                if set(confirmed) == {0, 8}:
+                    break
+            self.assertEqual(set(confirmed), {0, 8})
+            regions[0].locate_features.return_value = Match()
+            self.assertEqual(set(tracker.locate(image)[1]), {8})
+
 
 class PersistenceTests(unittest.TestCase):
+    def test_group_save_keeps_existing_file_and_retries_only_the_failed_member(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary)
+            image = np.zeros((100, 100, 3), np.uint8)
+            original = folder / "路线.routepack"
+            Project(image, "原路线").save(original)
+            first = Region(Project(image, "路线"), dirty=True)
+            second = Region(Project(image, "另一条"), dirty=True)
+            group = RouteGroup(folder, [first, second])
+
+            with patch.object(second.project, "save", side_effect=OSError("locked")):
+                with self.assertRaisesRegex(ValueError, "另一条.routepack"):
+                    group.save()
+            self.assertEqual(Project.load(original).name, "原路线")
+            self.assertEqual(first.path.name, "路线 (2).routepack")
+            self.assertFalse(first.dirty)
+            self.assertIsNone(second.path)
+            self.assertTrue(second.dirty)
+            self.assertEqual(group.save(), 1)
+            self.assertEqual(Project.load(second.path).name, "另一条")
+
     def test_unicode_path_roundtrip_and_tampered_coordinates(self):
         project = make_demo()
         with tempfile.TemporaryDirectory() as temporary:

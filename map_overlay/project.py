@@ -129,7 +129,7 @@ class Project:
                 raise ValueError("标记图片总大小超出区域上限。")
         self.markers.append(marker)
 
-    def save(self, path):
+    def save(self, path, *, replace=True):
         check_image(self.image)
         payload = dict(version=2, name=self.name, target_title=self.target_title, color=self.color,
                        markers=[dict(asset=m.asset.key, x=m.x, y=m.y, size=m.size) for m in self.markers])
@@ -148,7 +148,11 @@ class Project:
                         bundle.writestr("ink.png", encode_ink(self.ink))
                     for key, asset in self.marker_assets().items():
                         bundle.writestr(f"assets/{key}.png", asset.png)
-            os.replace(temporary, path)
+            if replace:
+                os.replace(temporary, path)
+            else:
+                # Windows rename fails if another file already owns the name.
+                os.rename(temporary, path)
         finally:
             if os.path.exists(temporary):
                 os.unlink(temporary)

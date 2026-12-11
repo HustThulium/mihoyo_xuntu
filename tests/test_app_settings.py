@@ -9,7 +9,7 @@ from unittest.mock import call, patch, Mock
 
 import numpy as np
 import cv2
-from PySide6.QtWidgets import QApplication, QLabel
+from PySide6.QtWidgets import QApplication, QLabel, QMessageBox, QPushButton
 from PySide6.QtCore import QEvent, QObject, QPoint, QTimer, Qt, QUrl, Slot
 from PySide6.QtGui import QColor, QDesktopServices, QImage, QPalette, QTransform
 from PySide6.QtTest import QTest
@@ -17,6 +17,7 @@ from PySide6.QtTest import QTest
 from map_overlay import APP_NAME, __version__, native
 from map_overlay.app import MainWindow
 from map_overlay.project import Marker, Project, decode_asset
+from map_overlay.route_group import Region, RouteGroup
 from map_overlay.settings import MinimapPosition, MinimapSettings
 from map_overlay.vision import Match
 
@@ -115,6 +116,9 @@ class AppSettingsTests(unittest.TestCase):
 
     def close_window(self):
         self.window.dirty = False
+        if self.window.group is not None:
+            for region in self.window.group.regions:
+                region.dirty = False
         self.window.close()
         self.window.deleteLater()
         self.app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
@@ -594,6 +598,111 @@ class AppSettingsTests(unittest.TestCase):
         self.assertIsNone(self.window.project_path)
         self.assertTrue(self.window.dirty)
         self.assertTrue(self.window.isVisible())
+
+    def test_group_actions_preserve_editing_and_save_independent_routepacks(self):
+        window = self.window
+        parent = self.path.parent
+        original = parent / "独立.routepack"
+        Project(self.image, "独立").save(original)
+        window.session_modes[1].click()
+        self.assertEqual(window.open_button.text(), "打开区域组")
+        self.assertFalse(window.save_button.isEnabled())
+        with patch("map_overlay.app.QFileDialog.getExistingDirectory", return_value=str(parent)), \
+                patch("map_overlay.app.QInputDialog.getText", return_value=("采集组", True)):
+            window.new_button.click()
+        folder = parent / "采集组"
+        self.assertTrue(folder.is_dir())
+        self.assertEqual(window.group.folder, folder)
+        self.assertEqual(window.empty_title.text(), "当前组没有区域")
+        buttons = {button.text(): button for button in window.group_panel.findChildren(QPushButton)}
+
+        with patch.object(window, "choose_file", return_value=str(original)):
+            buttons["添加已有区域"].click()
+        copied, = window.group.regions
+        self.assertEqual(copied.path.read_bytes(), original.read_bytes())
+        window.canvas.edits.remember(lambda: None)
+        window.project.color = "#123456"
+        window.annotations_changed()
+
+        with patch.object(window, "capture_action", side_effect=lambda callback: callback(self.image, None)), \
+                patch("map_overlay.app.RegionDialog") as selector, \
+                patch("map_overlay.app.QInputDialog.getText", return_value=("新底图", True)):
+            selector.return_value.exec.return_value = 1
+            selector.return_value.rect = [0, 0, 200, 160]
+            buttons["新建新区域"].click()
+        new = window.region
+        self.assertIsNone(new.path)
+        window.group_panel.rows[copied][0].click()
+        self.assertIs(window.region, copied)
+        self.assertIs(window.canvas.edits, copied.edits)
+        self.assertTrue(window.undo_button.isEnabled())
+        self.assertIn("未保存", window.group_panel.rows[new][1].text())
+
+        with patch("map_overlay.app.QMessageBox.question", return_value=QMessageBox.StandardButton.Cancel):
+            window.session_modes[0].click()
+            window.delete_region(copied)
+        self.assertTrue(window.session_modes[1].isChecked())
+        self.assertIn(copied, window.group.regions)
+        window.save_button.click()
+        self.assertEqual(Project.load(copied.path).color, "#123456")
+        self.assertNotEqual(Project.load(original).color, "#123456")
+        self.assertEqual(Project.load(new.path).name, "新底图")
+
+        with patch("map_overlay.app.QMessageBox.question", return_value=QMessageBox.StandardButton.Yes), \
+                patch("map_overlay.app.QFile") as file, patch.object(window, "error") as error:
+            file.return_value.moveToTrash.return_value = False
+            window.delete_region(copied)
+            error.assert_called_once()
+            self.assertIn(copied, window.group.regions)
+            file.return_value.moveToTrash.return_value = True
+            window.delete_region(copied)
+        self.assertEqual(window.group.regions, [new])
+        self.assertIs(window.region, new)
+        window.session_modes[0].click()
+        self.assertIsNone(window.project)
+        self.assertEqual(window.save_button.text(), "保存区域")
+        window.open_project(new.path)
+        self.assertEqual(window.project.name, "新底图")
+        window.open_group(folder)
+        self.assertEqual({region.project.name for region in window.group.regions}, {"独立", "新底图"})
+
+    def test_group_overlay_updates_layers_independently_of_the_selected_editor(self):
+        window = self.window
+        first, second = (Region(self.project_with_marker()) for _ in range(2))
+        first.project.name, second.project.name = "第一块", "第二块"
+        window.set_session(group=RouteGroup(self.path.parent, [first, second]), group_mode=True)
+        window.save_minimap_position(self.position, self.selected_image())
+        window.minimap_settings.minimize_on_tracking = False
+        with patch("map_overlay.app.TrackingWorker") as worker, \
+                patch("map_overlay.app.native.foreground_is", return_value=True) as foreground, \
+                patch("map_overlay.widgets.logical_geometry", return_value=(window.rect(), 1.0)), \
+                patch.object(window.overlay, "set_capture_excluded", return_value=True):
+            worker.return_value.hwnd, worker.return_value.position = 123, self.position
+            window.toggle_tracking()
+            self.assertEqual(len(worker.call_args.kwargs["regions"]), 2)
+            self.assertIsNone(window.preview_worker)
+            a = Match(matrix=np.eye(2, 3))
+            b = Match(matrix=np.array([[1, 0, 20], [0, 1, 10]], dtype=float))
+            frame = dict(generation=window.generation, time=time.monotonic(), ready=True,
+                         match=a, image=self.selected_image(), box=(120, 130, 100, 100))
+            window.receive_frame(dict(frame, confirmed={0: a, 1: b}))
+            self.assertEqual(window.visible_regions, (first, second))
+            self.assertEqual(len(window.last_preview_layers), 2)
+            self.assertIn("2 个区域", window.state.text())
+            self.assertEqual(window.overlay.layers[1][1].dx(), -20)
+
+            window.group_panel.rows[second][0].click()
+            self.assertIs(window.region, second)
+            self.assertIsNotNone(window.worker)
+            window.receive_frame(dict(frame, confirmed={0: a}, time=time.monotonic()))
+            self.assertEqual(window.visible_regions, (first,))
+            self.assertEqual(len(window.overlay.layers), 1)
+            self.assertNotIn("第二块", window.preview_regions.text())
+            foreground.return_value = False
+            window.expire_overlay()
+            self.assertFalse(window.overlay.isVisible())
+            self.assertEqual(window.visible_regions, ())
+            self.assertEqual(window.last_preview_layers, ())
 
     def test_capture_return_preserves_maximized_window(self):
         self.window.showMaximized()
