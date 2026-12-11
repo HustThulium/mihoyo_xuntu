@@ -10,11 +10,13 @@ CHROME = "#242a39"
 LIGHT = dict(window="#eae3d4", panel="#f3ede0", control="#f3ede0", hover="#e3d9c4",
              text="#303644", muted="#565960", disabled="#716d66", border="#c1b59e",
              heading="#735831", rail="#dcd2be", field="#f8f3e9", track="#b4a895",
-             gold="#dbc394", gold_hover="#e5cfa4", gold_border="#a5854c", on_gold="#2b2824")
+             gold="#dbc394", gold_hover="#e5cfa4", gold_border="#a5854c", on_gold="#2b2824",
+             success="#395d38", error="#883a31")
 DARK = dict(window="#283143", panel="#30384c", control="#39445a", hover="#46536b",
             text="#f4efe5", muted="#c1c8d5", disabled="#a5adbb", border="#53617a",
             heading="#d8bc89", rail="#242a39", field="#252d3e", track="#647087",
-            gold="#d7bd8d", gold_hover="#e2cda7", gold_border="#e2cb9e", on_gold="#2a2826")
+            gold="#d7bd8d", gold_hover="#e2cda7", gold_border="#e2cb9e", on_gold="#2a2826",
+            success="#b9d39f", error="#ffb5a9")
 THEMES = {"light": LIGHT, "dark": DARK}
 ICONS = Path(__file__).with_name("icons").as_posix()
 
@@ -117,6 +119,9 @@ def stylesheet(theme):
     QMainWindow, QDialog {{ background:{p['window']}; }}
     QLabel {{ color:{p['text']}; }}
     QLabel#muted, QLabel#shortcutHint {{ color:{p['muted']}; }}
+    QLabel#updateStatus[tone="success"] {{ color:{p['success']}; }}
+    QLabel#updateStatus[tone="error"] {{ color:{p['error']}; }}
+    QLabel#updateStatus[tone="link"] {{ color:{p['heading']}; }}
     QLabel#shortcutHint:disabled {{ color:{p['disabled']}; }}
     QLabel#primaryShortcut {{ color:{p['on_gold']}; }}
     QPushButton#primary {{ font-weight:700; }}

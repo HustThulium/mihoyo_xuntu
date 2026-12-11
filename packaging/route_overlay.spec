@@ -33,7 +33,7 @@ a = Analysis(
     binaries=[], datas=[(str(project_root / 'map_overlay' / 'icons'), 'map_overlay/icons')],
     hiddenimports=[], hookspath=[], hooksconfig={},
     runtime_hooks=[],
-    excludes=['PySide6.QtQml', 'PySide6.QtQuick', 'PySide6.QtNetwork', 'PySide6.QtOpenGLWidgets'],
+    excludes=['PySide6.QtQml', 'PySide6.QtQuick', 'PySide6.QtOpenGLWidgets'],
     noarchive=False, optimize=0,
 )
 

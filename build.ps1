@@ -16,10 +16,9 @@ if ($LASTEXITCODE -ne 0 -or $version -notmatch '^\d+\.\d+\.\d+$') {
     throw 'Could not read the release version from map_overlay.'
 }
 $samples = Get-Content -LiteralPath 'packaging/samples.json' -Raw -Encoding UTF8 | ConvertFrom-Json
-$sampleFiles = foreach ($name in $samples.files) {
+foreach ($name in $samples.files) {
     $file = Join-Path $samples.directory $name
     if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing release sample: $file" }
-    $file
 }
 $packageDir = Join-Path $PSScriptRoot 'dist/RouteOverlay'
 $settingsPath = Join-Path $packageDir 'settings.json'
@@ -44,8 +43,12 @@ try {
     }
 }
 Copy-Item -LiteralPath 'packaging/README.md', 'packaging/RELEASE_NOTES.md', 'THIRD_PARTY_NOTICES.md' -Destination $packageDir
-$sampleDestination = New-Item -ItemType Directory -Path (Join-Path $packageDir $samples.directory) -Force
-Copy-Item -LiteralPath $sampleFiles -Destination $sampleDestination.FullName
+$sampleDestination = Join-Path $packageDir $samples.directory
+foreach ($name in $samples.files) {
+    $destination = Join-Path $sampleDestination $name
+    New-Item -ItemType Directory -Path (Split-Path -Parent $destination) -Force | Out-Null
+    Copy-Item -LiteralPath (Join-Path $samples.directory $name) -Destination $destination
+}
 $licenseRoot = Join-Path $PSScriptRoot 'dist/RouteOverlay/THIRD_PARTY_LICENSES'
 New-Item -ItemType Directory -Path $licenseRoot -Force | Out-Null
 Get-ChildItem -LiteralPath 'packaging/licenses' -File | Copy-Item -Destination $licenseRoot

@@ -52,6 +52,7 @@ def extract_runtime(path: Path, destination: Path) -> Path:
     allowed = {'RouteOverlay.exe', '_internal', 'README.md', 'RELEASE_NOTES.md',
                'THIRD_PARTY_NOTICES.md', 'THIRD_PARTY_LICENSES', sample_directory}
     required = {'RouteOverlay.exe', '_internal/cv2/__init__.py', '_internal/cv2/cv2.pyd',
+                '_internal/PySide6/Qt6Network.dll', '_internal/PySide6/plugins/tls/qschannelbackend.dll',
                 '_internal/PySide6/translations/qtbase_zh_CN.qm',
                 'THIRD_PARTY_LICENSES/GPL-3.0-only.txt', 'THIRD_PARTY_LICENSES/LGPL-3.0-only.txt',
                 'THIRD_PARTY_LICENSES/Python-LICENSE.txt'}

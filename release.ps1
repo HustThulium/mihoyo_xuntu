@@ -55,8 +55,19 @@ try {
     & $projectPython 'tools/check_release.py' $runtimeZip.FullName $sourceZip
     if ($LASTEXITCODE -ne 0) { throw 'Release verification failed.' }
 
+    & $projectPython 'tools/build_update.py' $runtimeZip.FullName
+    if ($LASTEXITCODE -ne 0) { throw 'Could not build the offline update ZIP.' }
+    $updateZip = Get-ChildItem -LiteralPath $stage -File -Filter 'RouteOverlay-Update-v*-windows-x64.zip'
+
     $releaseDir = (New-Item -ItemType Directory -Path 'dist/release' -Force).FullName
-    foreach ($file in $sourceZip, $runtimeZip.FullName, "$($runtimeZip.FullName).sha256") {
+    $releaseFiles = @(
+        $sourceZip
+        $runtimeZip.FullName
+        "$($runtimeZip.FullName).sha256"
+        $updateZip.FullName
+        "$($updateZip.FullName).sha256"
+    )
+    foreach ($file in $releaseFiles) {
         Move-Item -LiteralPath $file -Destination $releaseDir -Force
     }
     Write-Output "Verified release files: $releaseDir"

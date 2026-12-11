@@ -20,8 +20,9 @@ from .route_group import Region, RouteGroup
 from .route_import import RouteExtraction
 from .route_import_ui import RouteAreaDialog, RouteMatchDialog, RoutePreviewDialog
 from .settings import MinimapPosition, MinimapSettings, portable_settings_path
-from .settings_ui import SettingsDialog
+from .settings_ui import SettingsDialog, confirm_update
 from .theme import apply_theme, segmented_buttons
+from .updates import UpdateController, UpdatePhase, portable_install_dir
 from .vision import Localizer
 from .widgets import (AnnotationView, RegionDialog, RegionGroupPanel, CalibrationDialog,
                       RouteOverlay, MinimapSettingsDialog, ink_size_control, qimage)
@@ -59,6 +60,12 @@ class MainWindow(QMainWindow):
         self.minimap_preview = None
         self.preview_at = 0
         self.group_preview_at = 0
+        self.closing_for_update = False
+        self.updates = UpdateController(self, install_dir=portable_install_dir())
+        queued = Qt.ConnectionType.QueuedConnection
+        self.updates.startup_update_available.connect(self.notify_startup_update, queued)
+        self.updates.install_ready.connect(self.request_update_install, queued)
+        self.updates.handoff_ready.connect(self.finish_update_handoff, queued)
         legacy_path = None
         if settings_path is None:
             settings_path = portable_settings_path()
@@ -146,7 +153,7 @@ class MainWindow(QMainWindow):
         self.settings_dialog = SettingsDialog(
             self.minimap_settings.preview_enabled, parent=self,
             minimize_on_tracking=self.minimap_settings.minimize_on_tracking,
-            theme=self.minimap_settings.theme)
+            theme=self.minimap_settings.theme, updates=self.updates)
         self.preview_toggle = self.settings_dialog.preview_toggle
         self.preview_toggle.toggled.connect(self.toggle_preview)
         self.settings_dialog.minimize_toggle.toggled.connect(self.toggle_minimize_on_tracking)
@@ -601,9 +608,12 @@ class MainWindow(QMainWindow):
             else:
                 self.preview_caption.setText("实时同步已暂停：画面过期或窗口状态变化")
 
-    def confirm_discard(self):
+    def unsaved_count(self):
         regions = self.group.regions if self.group is not None else (self.region,)
-        count = sum(region.dirty for region in regions)
+        return sum(region.dirty for region in regions)
+
+    def confirm_discard(self):
+        count = self.unsaved_count()
         if not count:
             return True
         message = (f"当前区域组有 {count} 个区域尚未保存，是否先保存？" if self.group_mode
@@ -1004,6 +1014,61 @@ class MainWindow(QMainWindow):
         if self.busy or self.settings_dialog.isVisible():
             return
         self.settings_dialog.exec()
+
+    def update_dialog_parent(self):
+        return self.settings_dialog if self.settings_dialog.isVisible() else self
+
+    def update_dialog_blocked(self):
+        active = QApplication.activeModalWidget()
+        return self.busy or (active is not None and active is not self.settings_dialog)
+
+    def notify_startup_update(self):
+        if not self.isVisible() or self.updates.phase != UpdatePhase.AVAILABLE:
+            return
+        if self.update_dialog_blocked():
+            QTimer.singleShot(500, self, self.notify_startup_update)
+            return
+        if confirm_update(self.update_dialog_parent(), self.updates.release):
+            self.settings_dialog.select_category("about")
+            if not self.settings_dialog.isVisible():
+                self.settings_dialog.open()
+            self.updates.download()
+
+    def request_update_install(self):
+        if self.updates.phase != UpdatePhase.READY:
+            return
+        if self.update_dialog_blocked():
+            self.updates.defer_install("请结束当前操作，再点「重启并更新」。")
+            return
+        count = self.unsaved_count()
+        if count:
+            detail = (f"当前区域组有 {count} 个区域尚未保存。" if self.group_mode
+                      else "当前区域有未保存修改。")
+            dialog = QMessageBox(self.update_dialog_parent())
+            dialog.setWindowTitle("保存修改后更新")
+            dialog.setIcon(QMessageBox.Icon.Question)
+            dialog.setText(detail + "保存后，循图将自动退出并安装新版。")
+            save = dialog.addButton("保存并更新", QMessageBox.ButtonRole.AcceptRole)
+            later = dialog.addButton("稍后更新", QMessageBox.ButtonRole.RejectRole)
+            dialog.setDefaultButton(later)
+            dialog.exec()
+            if dialog.clickedButton() is not save or not self.save_project():
+                self.updates.defer_install()
+                return
+        self.updates.start_handoff()
+
+    def finish_update_handoff(self):
+        if self.updates.phase != UpdatePhase.HANDOFF:
+            return
+        if self.update_dialog_blocked() or self.unsaved_count():
+            self.updates.defer_install("请完成当前操作并保存修改，再点「重启并更新」。")
+            return
+        self.closing_for_update = True
+        try:
+            if not self.close() and self.updates.phase == UpdatePhase.HANDOFF:
+                self.updates.defer_install("暂时无法退出循图，请稍后重试。")
+        finally:
+            self.closing_for_update = False
 
     def open_minimap_settings(self):
         if self.busy or self.settings_dialog.isVisible():
@@ -1406,12 +1471,22 @@ class MainWindow(QMainWindow):
         return super().nativeEvent(event_type, message)
 
     def closeEvent(self, event):
-        if not self.stop_tracking(show=False) or not self.confirm_discard():
+        if not self.stop_tracking(show=False) or (not self.closing_for_update and not self.confirm_discard()):
             event.ignore()
             return
         if not self.stop_preview():
             event.ignore()
             return
+        if self.closing_for_update:
+            try:
+                self.updates.commit_handoff()
+            except OSError as exc:
+                self.updates.defer_install(str(exc))
+                self.sync_preview()
+                event.ignore()
+                return
+            self.settings_dialog.reject()
+        self.updates.shutdown()
         native.unregister_hotkeys(int(self.winId()), self.registered)
         self.overlay.close()
         event.accept()

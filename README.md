@@ -6,13 +6,19 @@
 
 ## 快速开始
 
-已发布的便携 ZIP 可在 [GitHub Releases](https://github.com/HustThulium/mihoyo_xuntu/releases) 下载。完整解压到可写目录，双击 `RouteOverlay.exe` 即可运行，无需安装 Python。下文以 `main` 为准，区域组与新版导入清理尚未进入 `v0.1.0`。
+已发布的便携 ZIP 可在 [GitHub Releases](https://github.com/HustThulium/mihoyo_xuntu/releases) 下载。完整解压到可写目录，双击 `RouteOverlay.exe` 即可运行，无需安装 Python。区域组和新版导入清理从 `v0.2.0` 起提供。
 
 1. 选择游戏窗口，关闭游戏大地图，在「小地图位置设置…」中框选小地图。
 2. 打开随包的样例 `.routepack`，或从游戏大地图「新建区域」，手绘路线或导入攻略图。
 3. 关闭游戏大地图，点击「开始叠加」，回到游戏的对应区域。按 **Ctrl+Alt+F9** 可开始或停止叠加，**Ctrl+Alt+F11** 可切换截图模式。
 
 随包样例的使用步骤见 [发布包说明](packaging/README.md)。
+
+## 升级便携版
+
+从 v0.2.0 起，可以在「设置 → 关于」检查更新。启动时发现可安装的正式版也会提示。选择「下载并安装」后，循图会校验更新包，安装并重启。下载失败时，可在 [GitHub 发布页](https://github.com/HustThulium/mihoyo_xuntu/releases)手动下载。
+
+从 v0.1.0 升级时，先退出循图，再把离线更新包解压到旧版 EXE 所在目录，运行 `RouteOverlay-Updater` 文件夹中的 `RouteOverlay-Updater.exe`。升级器会保留设置、个人路线和已有样例，并备份旧版程序文件。
 
 ## 多区域叠加
 
@@ -38,6 +44,6 @@ py -3.12 -m venv .venv
 如果沿用安装过 `opencv-python` 的旧虚拟环境，请先卸载它，再按锁定文件安装依赖。两种 OpenCV wheel 共用 `cv2` 模块。
 
 - 运行测试 `.\.venv\Scripts\python.exe -m unittest discover -s tests -v`。
-- 在 Windows 桌面会话运行 `.\release.cmd`，生成并校验运行 ZIP、`.sha256` 校验文件和 Qt 源码 ZIP，产物位于 `dist/release/`。
+- 在 Windows 桌面会话运行 `.\release.cmd`，在 `dist/release/` 生成完整运行 ZIP、离线更新 ZIP、各自的 `.sha256` 校验文件和 Qt 源码 ZIP。
 
 依赖与许可见 [第三方声明](THIRD_PARTY_NOTICES.md)。

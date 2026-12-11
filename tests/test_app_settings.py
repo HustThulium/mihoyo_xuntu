@@ -19,6 +19,8 @@ from map_overlay.app import MainWindow
 from map_overlay.project import Marker, Project, decode_asset
 from map_overlay.route_group import Region, RouteGroup
 from map_overlay.settings import MinimapPosition, MinimapSettings
+from map_overlay.update_packages import PERSONAL_RELEASE_URL
+from map_overlay.updates import UpdatePhase
 from map_overlay.vision import Match
 
 
@@ -394,10 +396,10 @@ class AppSettingsTests(unittest.TestCase):
         self.assertEqual(page.findChild(QLabel, "aboutAppName").text(), APP_NAME)
         self.assertTrue(any(f"版本 {__version__}" in label.text() for label in labels))
         icons = page.findChildren(QLabel, "aboutLinkIcon")
-        self.assertEqual(len(icons), 2)
+        self.assertEqual(len(icons), 3)
         self.assertTrue(all(not icon.pixmap().isNull() for icon in icons))
         links = [label for label in labels if label.openExternalLinks()]
-        urls = ["https://github.com/HustThulium/mihoyo_xuntu", "https://space.bilibili.com/603381"]
+        urls = ["https://github.com/HustThulium/mihoyo_xuntu", "https://space.bilibili.com/603381", PERSONAL_RELEASE_URL]
         self.assertEqual(len(links), len(urls))
         for link, url in zip(links, urls):
             self.assertIn(f">{url}</a>", link.text())
@@ -413,6 +415,7 @@ class AppSettingsTests(unittest.TestCase):
         QDesktopServices.setUrlHandler("https", browser, "open")
         try:
             for link in links:
+                page.ensureWidgetVisible(link)
                 QTest.mouseClick(link, Qt.MouseButton.LeftButton, pos=QPoint(8, link.height() // 2))
         finally:
             QDesktopServices.unsetUrlHandler("https")
@@ -425,6 +428,48 @@ class AppSettingsTests(unittest.TestCase):
         updated_color = links[0].palette().color(QPalette.ColorRole.Link).name()
         self.assertNotEqual(updated_color, original_color)
         self.assertTrue(all(f'color:{updated_color}' in link.text() for link in links))
+
+    def test_checked_package_waits_for_unsaved_edits(self):
+        self.window.updates.phase = UpdatePhase.READY
+        self.window.dirty = True
+        with patch.object(self.window.updates, "start_handoff") as handoff:
+            def defer():
+                dialog = self.app.activeModalWidget()
+                next(button for button in dialog.buttons() if button.text() == "稍后更新").click()
+
+            QTimer.singleShot(0, defer)
+            self.window.request_update_install()
+            handoff.assert_not_called()
+            self.assertTrue(self.window.dirty)
+            self.assertEqual(self.window.updates.phase, UpdatePhase.READY)
+            self.assertIn("保存修改", self.window.updates.detail)
+
+    def test_save_failure_prevents_handoff(self):
+        self.window.updates.phase = UpdatePhase.READY
+        self.window.dirty = True
+        with (patch.object(self.window, "save_project", return_value=False),
+              patch.object(self.window.updates, "start_handoff") as handoff):
+            def accept():
+                dialog = self.app.activeModalWidget()
+                next(button for button in dialog.buttons() if button.text() == "保存并更新").click()
+
+            QTimer.singleShot(0, accept)
+            self.window.request_update_install()
+            handoff.assert_not_called()
+            self.assertTrue(self.window.dirty)
+
+    def test_startup_update_prompts_without_settings_and_opens_about_to_download(self):
+        self.window.show()
+        self.window.updates.phase = UpdatePhase.AVAILABLE
+        with (patch("map_overlay.app.confirm_update", return_value=True) as confirm,
+              patch.object(self.window.updates, "download") as download):
+            self.window.notify_startup_update()
+            confirm.assert_called_once_with(self.window, self.window.updates.release)
+            download.assert_called_once_with()
+            settings = self.window.settings_dialog
+            self.assertTrue(settings.isVisible())
+            self.assertEqual(settings.pages.currentIndex(), settings.category_indexes["about"])
+            settings.reject()
 
     def test_window_preference_switch_persists_and_rolls_back_failed_save(self):
         toggle = self.window.settings_dialog.minimize_toggle

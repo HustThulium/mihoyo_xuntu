@@ -1,15 +1,19 @@
 """Categorized program preferences; persistence stays in MainWindow."""
 from __future__ import annotations
 
-from PySide6.QtCore import QEvent, Qt, QSize
-from PySide6.QtGui import QIcon, QPainter, QPalette
+from html import escape
+
+from PySide6.QtCore import QEvent, Qt, QSize, QUrl
+from PySide6.QtGui import QDesktopServices, QIcon, QPainter, QPalette
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFrame, QHBoxLayout, QLabel,
-                              QListWidget, QListWidgetItem, QPushButton,
+                              QListWidget, QListWidgetItem, QProgressBar, QPushButton,
                               QScrollArea, QStackedWidget, QVBoxLayout, QWidget)
 
 from . import APP_DESCRIPTION, APP_NAME, __version__
 from .settings import DEFAULT_THEME, THEME_CHOICES
 from .theme import ICONS
+from .update_packages import PERSONAL_RELEASE_URL, PROJECT_URL, RELEASES_URL
+from .updates import UpdatePhase
 
 
 class SettingsSwitch(QCheckBox):
@@ -62,11 +66,208 @@ class AboutLink(QLabel):
 
     def update_link(self):
         color = self.palette().color(QPalette.ColorRole.Link).name()
-        self.setText(f'<a href="{self.url}" style="color:{color}">{self.url}</a>')
+        url = escape(self.url)
+        self.setText(f'<a href="{url}" style="color:{color}">{url}</a>')
+
+
+def add_release_sources(column, github_url):
+    for name, url in (("GitHub 发布页", github_url), ("作者个人站", PERSONAL_RELEASE_URL)):
+        title = QLabel(name)
+        title.setObjectName("panelHeading")
+        column.addWidget(title)
+        column.addWidget(AboutLink(url))
+
+
+def release_dialog(parent, github_url, *, notes=False):
+    dialog = QDialog(parent)
+    dialog.setWindowTitle("查看发布说明" if notes else "前往发布页")
+    dialog.setMinimumWidth(400)
+    column = QVBoxLayout(dialog)
+    column.addWidget(SettingsDialog.description(
+        "选择一个来源查看更新说明和下载信息。" if notes else "可在发布页下载 Windows x64 更新包。"))
+    add_release_sources(column, github_url)
+    close = QPushButton("返回")
+    close.clicked.connect(dialog.reject)
+    column.addWidget(close, alignment=Qt.AlignmentFlag.AlignRight)
+    dialog.exec()
+
+
+def confirm_update(parent, release):
+    dialog = QDialog(parent)
+    dialog.setWindowTitle("循图更新")
+    dialog.setMinimumWidth(420)
+    column = QVBoxLayout(dialog)
+    title = QLabel(f"发现新版本 v{release.version}")
+    title.setObjectName("dialogHeading")
+    column.addWidget(title)
+    column.addWidget(SettingsDialog.description(
+        f"是否下载并安装？更新包{size_label(release.asset.size)}。校验通过后，循图将自动重启。"))
+    column.addWidget(QLabel("查看发布说明"))
+    add_release_sources(column, release.page)
+    buttons = QHBoxLayout()
+    buttons.addStretch()
+    later = QPushButton("稍后")
+    later.setDefault(True)
+    later.clicked.connect(dialog.reject)
+    download = QPushButton("下载并安装")
+    download.setObjectName("primary")
+    download.setAutoDefault(False)
+    download.clicked.connect(dialog.accept)
+    buttons.addWidget(later)
+    buttons.addWidget(download)
+    column.addLayout(buttons)
+    return dialog.exec() == QDialog.DialogCode.Accepted
+
+
+def size_label(size):
+    return f"约 {size / 1_000_000:.0f} MB" if size >= 1_000_000 else f"约 {max(1, size // 1_000)} KB"
+
+
+class UpdateCard(QFrame):
+    def __init__(self, updates):
+        super().__init__()
+        self.updates = updates
+        self.setObjectName("settingsCard")
+        column = QVBoxLayout(self)
+        column.setContentsMargins(20, 14, 20, 14)
+        column.setSpacing(8)
+        top = QHBoxLayout()
+        title = QLabel("软件更新")
+        title.setObjectName("panelHeading")
+        top.addWidget(title, 1)
+        self.check = self.add_button(top, "检查更新", updates.check)
+        self.check.setObjectName("checkForUpdates")
+        column.addLayout(top)
+
+        self.install_notice = self.add_text(column)
+        self.install_notice.setObjectName("updateStatus")
+        self.status = self.add_text(column)
+        self.status.setObjectName("updateStatus")
+        self.detail = self.add_text(column, muted=True)
+        self.progress = QProgressBar()
+        self.progress.setAccessibleName("更新包下载进度")
+        column.addWidget(self.progress)
+
+        actions = QHBoxLayout()
+        self.download = self.add_button(actions, "下载并安装", updates.download)
+        self.download.setObjectName("primary")
+        self.cancel = self.add_button(actions, "取消下载", updates.cancel_download)
+        self.resume = self.add_button(actions, "重启并更新", updates.install_ready.emit)
+        self.resume.setObjectName("primary")
+        self.release = self.add_button(actions, "前往发布页", self.show_release_pages)
+        self.logs = self.add_button(actions, "查看更新日志", self.open_log)
+        actions.addStretch()
+        column.addLayout(actions)
+        self.checked_at = self.add_text(column, muted=True)
+        updates.changed.connect(self.refresh)
+        self.refresh()
+
+    @staticmethod
+    def add_button(row, title, callback):
+        button = QPushButton(title)
+        button.setAutoDefault(False)
+        button.clicked.connect(callback)
+        row.addWidget(button)
+        return button
+
+    @staticmethod
+    def add_text(column, *, muted=False):
+        label = QLabel()
+        label.setTextFormat(Qt.TextFormat.PlainText)
+        label.setWordWrap(True)
+        if muted:
+            label.setObjectName("muted")
+        column.addWidget(label)
+        return label
+
+    @staticmethod
+    def set_status_tone(label, tone):
+        if label.property("tone") != tone:
+            label.setProperty("tone", tone)
+            label.style().unpolish(label)
+            label.style().polish(label)
+
+    def refresh(self):
+        updates = self.updates
+        phase = updates.phase
+        release = updates.release
+        version = f"v{release.version}" if release else ""
+        status = {
+            UpdatePhase.IDLE: "尚未检查更新",
+            UpdatePhase.CHECKING: "正在查询 GitHub 发布信息…",
+            UpdatePhase.CURRENT: "已是最新版本",
+            UpdatePhase.AVAILABLE: f"发现新版本 {version}",
+            UpdatePhase.MANUAL_ONLY: f"发现 {version}，暂无法自动更新",
+            UpdatePhase.CHECK_FAILED: "检查失败",
+            UpdatePhase.DOWNLOADING: "正在下载更新包…",
+            UpdatePhase.VERIFYING: "正在校验更新包…",
+            UpdatePhase.DOWNLOAD_FAILED: "下载失败",
+            UpdatePhase.INVALID_PACKAGE: "更新包校验失败",
+            UpdatePhase.CANCELLED: "已取消下载",
+            UpdatePhase.READY: "更新包已下载",
+            UpdatePhase.HANDOFF: "正在准备安装…",
+        }[phase]
+        detail = updates.detail
+        if phase == UpdatePhase.AVAILABLE:
+            status += f" · {size_label(release.asset.size)}"
+            detail = "校验通过后，循图将自动重启完成更新。"
+        elif phase in {UpdatePhase.DOWNLOAD_FAILED, UpdatePhase.INVALID_PACKAGE}:
+            detail += "\n请重试，或到发布页手动下载更新包。"
+        self.status.setText(status)
+        self.set_status_tone(self.status, {
+            UpdatePhase.AVAILABLE: "link", UpdatePhase.CURRENT: "success",
+            UpdatePhase.CHECK_FAILED: "error", UpdatePhase.DOWNLOAD_FAILED: "error",
+            UpdatePhase.INVALID_PACKAGE: "error",
+        }.get(phase, "normal"))
+        self.detail.setText(detail)
+        self.detail.setVisible(bool(detail))
+        self.checked_at.setText(updates.last_checked)
+        self.checked_at.setVisible(bool(updates.last_checked))
+        self.check.setEnabled(updates.can_check)
+        self.check.setText({
+            UpdatePhase.CHECKING: "检查中…", UpdatePhase.CHECK_FAILED: "重试检查",
+        }.get(phase, "检查更新"))
+        self.progress.setVisible(phase in {UpdatePhase.DOWNLOADING, UpdatePhase.VERIFYING})
+        self.progress.setRange(0, 0 if phase == UpdatePhase.VERIFYING else 100)
+        self.progress.setValue(updates.progress)
+
+        retry = phase in {UpdatePhase.DOWNLOAD_FAILED, UpdatePhase.INVALID_PACKAGE}
+        notes = phase in {UpdatePhase.AVAILABLE, UpdatePhase.CANCELLED}
+        result = updates.install_result
+        failed = result is not None and result.status == "failed"
+        notice = ""
+        if failed:
+            notice = f"安装失败，当前版本 v{updates.version}。{result.detail}"
+        elif result is not None:
+            notice = f"已升级至 v{updates.version}。"
+        self.install_notice.setText(notice)
+        self.set_status_tone(self.install_notice, "error" if failed else "success")
+        self.install_notice.setVisible(bool(notice))
+        self.download.setVisible(notes or retry)
+        self.download.setText("重试下载" if retry else "下载并安装")
+        self.cancel.setVisible(phase == UpdatePhase.DOWNLOADING)
+        self.resume.setVisible(phase == UpdatePhase.READY)
+        self.release.setText("查看发布说明" if notes and not failed else "前往发布页")
+        self.release.setVisible(notes or retry or phase in {UpdatePhase.MANUAL_ONLY, UpdatePhase.CHECK_FAILED}
+                                or (failed and updates.can_check))
+        self.logs.setVisible(failed and updates.log_path is not None and updates.log_path.is_file())
+
+    def show_release_pages(self):
+        release = self.updates.release
+        result = self.updates.install_result
+        github_url = release.page if release else RELEASES_URL
+        if release is None and result is not None and result.status == "failed":
+            github_url = f"{RELEASES_URL}/tag/v{result.version}"
+        release_dialog(self, github_url, notes=self.release.text() == "查看发布说明")
+
+    def open_log(self):
+        path = self.updates.log_path
+        if path is not None:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
 
 
 class SettingsDialog(QDialog):
-    def __init__(self, preview_enabled, parent=None, *, minimize_on_tracking=True, theme=DEFAULT_THEME):
+    def __init__(self, preview_enabled, parent=None, *, minimize_on_tracking=True, theme=DEFAULT_THEME, updates=None):
         super().__init__(parent)
         self.setObjectName("settingsDialog")
         self.setWindowTitle(f"设置 · {APP_NAME}")
@@ -145,7 +346,7 @@ class SettingsDialog(QDialog):
         appearance.addStretch()
 
         about = self.add_category("about", "关于")
-        self.add_about_details(about)
+        self.add_about_details(about, updates)
         about.addStretch()
 
         self.categories.currentRowChanged.connect(self.pages.setCurrentIndex)
@@ -153,7 +354,7 @@ class SettingsDialog(QDialog):
             lambda index: saved_hint.setVisible(index != self.category_indexes["about"]))
         self.select_category("general")
 
-    def add_about_details(self, column):
+    def add_about_details(self, column, updates):
         summary = self.add_card(column)
         row = QHBoxLayout()
         row.setSpacing(16)
@@ -169,9 +370,13 @@ class SettingsDialog(QDialog):
         row.addLayout(details, 1)
         summary.addLayout(row)
 
+        if updates is not None:
+            column.addWidget(UpdateCard(updates))
+
         links = self.add_card(column)
-        self.add_about_link(links, "github", "项目 GitHub", "https://github.com/HustThulium/mihoyo_xuntu")
+        self.add_about_link(links, "github", "项目 GitHub", PROJECT_URL)
         self.add_about_link(links, "bilibili", "作者 B 站", "https://space.bilibili.com/603381")
+        self.add_about_link(links, "globe", "作者个人站", PERSONAL_RELEASE_URL)
 
     def add_about_link(self, column, icon_name, title, url):
         row = QHBoxLayout()
