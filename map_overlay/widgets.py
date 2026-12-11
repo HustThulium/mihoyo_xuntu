@@ -20,9 +20,11 @@ from . import native
 
 
 def qimage(bgr):
-    rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+    alpha = bgr.shape[2] == 4
+    rgb = cv2.cvtColor(bgr, cv2.COLOR_BGRA2RGBA if alpha else cv2.COLOR_BGR2RGB)
     h, w = rgb.shape[:2]
-    return QImage(rgb.data, w, h, int(rgb.strides[0]), QImage.Format.Format_RGB888).copy()
+    fmt = QImage.Format.Format_RGBA8888 if alpha else QImage.Format.Format_RGB888
+    return QImage(rgb.data, w, h, int(rgb.strides[0]), fmt).copy()
 
 
 def ink_size_control(label, maximum, value):

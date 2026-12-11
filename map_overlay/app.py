@@ -755,7 +755,7 @@ class MainWindow(QMainWindow):
             path = self.choose_file("导入路线图", "路线图 (*.png *.jpg *.jpeg *.bmp)")
             if not path:
                 return
-            source = read_image(path)
+            source = read_image(path, preserve_alpha=True)
             area = RouteAreaDialog(source, self)
             while area.exec() == QDialogAccepted:
                 selected = source

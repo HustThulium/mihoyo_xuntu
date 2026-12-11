@@ -117,8 +117,18 @@ class Localizer:
     def register_route(self, image):
         """Register a rectangular still image without changing live tracking state."""
         scale = min(1.0, 2400 / max(image.shape[:2]))
-        work = cv2.resize(image, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA) if scale < 1 else image
-        keys, descriptors = self.detector.detectAndCompute(gray(work), None)
+        def scaled(layer):
+            return cv2.resize(layer, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA) if scale < 1 else layer
+
+        mask = None
+        if image.shape[2] == 4:
+            # Exclude hidden terrain before resampling as well as at keypoint centres.
+            alpha = cv2.extractChannel(image, 3)
+            work = scaled(cv2.multiply(gray(image), alpha, scale=1/255))
+            mask = scaled(alpha)
+        else:
+            work = gray(scaled(image))
+        keys, descriptors = self.detector.detectAndCompute(work, mask)
         if descriptors is not None and len(keys) >= 8:
             points = np.float32([key.pt for key in keys]) / scale
             match = self._match(points, descriptors, self.points, self.full_matcher, image.shape, still=True)

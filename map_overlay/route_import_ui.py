@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import numpy as np
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
 from PySide6.QtGui import (QBrush, QColor, QImage, QKeySequence, QPainter,
@@ -9,6 +11,7 @@ from PySide6.QtWidgets import (QCheckBox, QDialog, QHBoxLayout, QLabel, QPushBut
 
 from .annotations import ERASER_DIAMETER, MAX_ERASER_DIAMETER, erase_ink, paint_markers
 from .geometry import transform_points
+from .route_import import clear_pixels
 from .theme import segmented_buttons, workflow_layout
 from .widgets import ImageView, ink_checkerboard, ink_size_control, paint_eraser_cursor
 
@@ -134,14 +137,32 @@ class RouteMatchDialog(QDialog):
         self.reject()
 
 
+@dataclass
+class ManualErase:
+    path: QPainterPath
+    diameter: int
+
+    def apply(self, ink):
+        erase_ink(ink, self.path, self.diameter)
+
+
+@dataclass
+class AutoClean:
+    pixels: np.ndarray
+
+    def apply(self, ink):
+        clear_pixels(ink, self.pixels)
+
+
 class InkPreview(ImageView):
     def __init__(self, extraction, project):
         self.ink = None
         self.ink_only = False
         self.diameter = ERASER_DIAMETER
         self.pointer = None
-        self.path = None
-        self.actions = []
+        self.stroke = None
+        self.erase_preview = None
+        self.actions: list[ManualErase | AutoClean] = []
         self.extraction = extraction
         self.project = project
         self.origin = QPointF(*extraction.origin)
@@ -157,24 +178,34 @@ class InkPreview(ImageView):
 
     @property
     def cleaned(self):
-        return any(path is None for path, _ in self.actions)
+        return any(isinstance(action, AutoClean) for action in self.actions)
 
     def rebuild(self):
-        self.ink = self.extraction.image(self.sensitivity, self.cleaned)
-        for path, diameter in self.actions:
-            if path is not None:
-                erase_ink(self.ink, path, diameter)
+        self.ink = self.extraction.image(self.sensitivity)
+        for action in self.actions:
+            action.apply(self.ink)
         self.viewport().update()
 
     def clean(self):
-        if not self.cleaned:
-            self.actions.append((None, 0))
-            self.rebuild()
+        pixels = self.extraction.cleanup_pixels(self.ink, self.sensitivity)
+        if pixels.size:
+            # Replay the actual removal, even after a sensitivity change.
+            action = AutoClean(pixels)
+            action.apply(self.ink)
+            self.actions.append(action)
+            self.viewport().update()
+        return pixels.size
 
     def undo(self):
-        if self.actions:
-            self.actions.pop()
-            self.rebuild()
+        if self.stroke is not None:
+            self.stroke = self.erase_preview = None
+            self.viewport().update()
+            return True
+        if not self.actions:
+            return False
+        self.actions.pop()
+        self.rebuild()
+        return True
 
     def drawForeground(self, painter, rect):
         if self.ink is None:
@@ -186,7 +217,7 @@ class InkPreview(ImageView):
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
         if not self.ink_only and self.project.ink is not None:
             painter.drawImage(0, 0, self.project.ink)
-        painter.drawImage(self.origin, self.ink)
+        painter.drawImage(self.origin, self.erase_preview if self.erase_preview is not None else self.ink)
         if not self.ink_only:
             paint_markers(painter, self.project.markers, QTransform(), rect, 1 / self.transform().m11())
         if self.mode == "erase" and self.pointer is not None:
@@ -196,37 +227,41 @@ class InkPreview(ImageView):
     def mousePressEvent(self, event):
         if self.mode == "erase" and event.button() == Qt.MouseButton.LeftButton and self.image_point(event):
             self.pointer = self.mapToScene(event.position().toPoint())
-            self.path = QPainterPath(self.pointer - self.origin)
-            erase_ink(self.ink, self.path, self.diameter)
+            self.stroke = ManualErase(QPainterPath(self.pointer - self.origin), self.diameter)
+            self.erase_preview = QImage(self.ink)
+            self.stroke.apply(self.erase_preview)
             self.viewport().update()
             return
         super().mousePressEvent(event)
 
     def extend_stroke(self, point):
         point = point - self.origin
-        previous = self.path.currentPosition()
+        previous = self.stroke.path.currentPosition()
         if previous != point:
-            self.path.lineTo(point)
+            self.stroke.path.lineTo(point)
             segment = QPainterPath(previous)
             segment.lineTo(point)
-            erase_ink(self.ink, segment, self.diameter)
+            erase_ink(self.erase_preview, segment, self.stroke.diameter)
 
     def mouseMoveEvent(self, event):
         self.pointer = self.mapToScene(event.position().toPoint())
-        if self.path is not None:
+        if self.stroke is not None:
             self.extend_stroke(self.pointer)
         elif self.mode != "erase":
             super().mouseMoveEvent(event)
         self.viewport().update()
 
     def mouseReleaseEvent(self, event):
-        if self.path is not None and event.button() == Qt.MouseButton.LeftButton:
+        if self.stroke is not None and event.button() == Qt.MouseButton.LeftButton:
             self.extend_stroke(self.mapToScene(event.position().toPoint()))
-            radius = self.diameter / 2
-            bounds = self.path.boundingRect().adjusted(-radius, -radius, radius, radius)
-            if bounds.intersects(QRectF(self.ink.rect())):
-                self.actions.append((self.path, self.diameter))
-            self.path = None
+            # Commit with the same complete path used on replay, so overlapping
+            # segments do not change antialiased edges after undo.
+            self.erase_preview = None
+            before = QImage(self.ink)
+            self.stroke.apply(self.ink)
+            if self.ink != before:
+                self.actions.append(self.stroke)
+            self.stroke = None
             self.viewport().update()
             return
         super().mouseReleaseEvent(event)
@@ -284,6 +319,7 @@ class RoutePreviewDialog(QDialog):
         row = QHBoxLayout(cleanup)
         row.setContentsMargins(0, 2, 0, 2)
         self.auto_clean = QPushButton("自动清理")
+        self.auto_clean.setToolTip("基于当前墨迹分轮清理碎块，重复点击可继续清理。每轮均可撤销。")
         self.auto_clean.clicked.connect(self.clean)
         row.addWidget(self.auto_clean)
         self.eraser = QCheckBox("橡皮擦")
@@ -344,13 +380,17 @@ class RoutePreviewDialog(QDialog):
         self.set_tool()
 
     def clean(self):
-        self.view.clean()
-        self.auto_clean.setEnabled(False)
-        self.message.setText("已清理孤立的低色差碎点，可撤销。")
+        count = self.view.clean()
+        if count:
+            self.message.setText(f"本轮清除 {count:,} 个像素，可继续清理或撤销。")
+        else:
+            self.message.setText("未发现可清理的碎点。可用橡皮擦去除剩余杂物。")
 
     def undo(self):
-        self.view.undo()
-        self.auto_clean.setEnabled(not self.view.cleaned)
+        if self.view.undo():
+            self.message.setText("已撤销上一步。")
+        else:
+            self.message.setText("没有可撤销的操作。")
 
     def previous(self):
         if self.pages.currentIndex() == 1:

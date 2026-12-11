@@ -31,8 +31,19 @@ PNG_HEADER = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR"
 INK_FORMAT = QImage.Format.Format_ARGB32_Premultiplied
 
 
-def read_image(path):
+def read_image(path, *, preserve_alpha=False):
     data = np.fromfile(str(path), dtype=np.uint8)
+    if preserve_alpha and data[:len(PNG_HEADER)].tobytes() == PNG_HEADER:
+        # Qt also honours PNG colour-key transparency (including grayscale tRNS).
+        png = data.tobytes()
+        check_reference_size(*png_size(png, "路线图"))
+        decoded = QImage.fromData(png, "PNG").convertToFormat(QImage.Format.Format_RGBA8888)
+        if decoded.isNull():
+            raise ValueError("无法读取路线 PNG。")
+        rgba = np.frombuffer(decoded.constBits(), np.uint8).reshape(decoded.height(), decoded.width(), 4)
+        # Keep the existing BGR pipeline for screenshots with an opaque alpha channel.
+        mode = cv2.COLOR_RGBA2BGRA if rgba[:, :, 3].min() < 255 else cv2.COLOR_RGBA2BGR
+        return cv2.cvtColor(rgba, mode)
     image = cv2.imdecode(data, cv2.IMREAD_COLOR)
     if image is None:
         raise ValueError("无法读取图片，请使用 PNG 或 JPG。")

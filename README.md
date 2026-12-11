@@ -14,6 +14,13 @@
 
 随包样例的使用步骤见 [发布包说明](packaging/README.md)。
 
+## 导入路线图
+
+1. 在地图上方的绘制工具栏点击「导入路线图…」，选择整图或框选路线和周围地形。透明 PNG 的边缘和孔洞会保留。只有线条、看不到地形的图片可能无法自动匹配。
+2. 核对匹配位置后，切换到「只看本次墨迹」，调节灵敏度，检查细线和点位是否完整。切回「叠加底图」可对照已有路线。
+3. 可多次点击「自动清理」，每轮都根据剩余墨迹清理碎块。也可先用橡皮擦断开与路线相连的杂块，再清理。按 **Ctrl+Z** 可逐步撤销。
+4. 点击「保存墨迹」合入当前区域，再点「保存区域」写入文件。
+
 ## 从源码运行与构建
 
 使用 Python 3.12 x64。
@@ -26,7 +33,7 @@ py -3.12 -m venv .venv
 
 如果沿用安装过 `opencv-python` 的旧虚拟环境，请先卸载它，再按锁定文件安装依赖。两种 OpenCV wheel 共用 `cv2` 模块。
 
-- 运行测试 `\.\.venv\Scripts\python.exe -m unittest discover -s tests -v`。
+- 运行测试 `.\.venv\Scripts\python.exe -m unittest discover -s tests -v`。
 - 在 Windows 桌面会话运行 `.\release.cmd`，生成并校验运行 ZIP、`.sha256` 校验文件和 Qt 源码 ZIP，产物位于 `dist/release/`。
 
 依赖与许可见 [第三方声明](THIRD_PARTY_NOTICES.md)。
